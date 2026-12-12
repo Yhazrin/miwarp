@@ -128,11 +128,7 @@ pub fn clear_model_if_provider_overrides(
     agent_model: &Option<String>,
     provider_models: &Option<Vec<String>>,
 ) {
-    let Some(provider_list) =
-        provider_models
-            .as_ref()
-            .and_then(|m| if m.is_empty() { None } else { Some(m) })
-    else {
+    let Some(provider_list) = provider_models.as_ref().filter(|m| !m.is_empty()) else {
         return;
     };
 

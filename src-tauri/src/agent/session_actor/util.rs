@@ -78,12 +78,7 @@ pub(crate) fn is_protocol_noise(line: &str) -> bool {
     // a colored "OK"). Digit-bearing lines like version banners
     // ("v1.2.3") are kept because they could be truncated
     // timestamps or partial protocol events.
-    let has_digit = stripped_trimmed.chars().any(|c| c.is_ascii_digit());
-    if !has_digit {
-        return true;
-    }
-
-    false
+    !stripped_trimmed.bytes().any(|c| c.is_ascii_digit())
 }
 
 /// Strip ANSI CSI sequences (`ESC [ ... letter`) and a few common

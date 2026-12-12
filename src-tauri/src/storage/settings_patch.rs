@@ -199,7 +199,7 @@ pub fn apply_patch(settings: &mut UserSettings, patch: UserSettingsPatch) -> Res
         settings.default_agent = v;
     }
     if let Some(model) = patch.default_model {
-        settings.default_model = model.and_then(|v| if v.is_empty() { None } else { Some(v) });
+        settings.default_model = model.filter(|v| !v.is_empty());
     }
     if let Some(Some(tools)) = patch.allowed_tools.clone() {
         settings.allowed_tools = tools;

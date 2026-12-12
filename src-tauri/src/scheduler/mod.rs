@@ -257,7 +257,7 @@ fn is_workspace_busy(cwd: &str, app: &AppHandle) -> bool {
     // Also consider ad-hoc chat sessions that may be running on the same cwd.
     let sessions = app.state::<crate::agent::adapter::ActorSessionMap>();
     if let Ok(map) = sessions.try_lock() {
-        for (_id, handle) in map.iter() {
+        for handle in map.values() {
             if !handle.cmd_tx.is_closed() {
                 // No cwd on the handle, so fall back to a best-effort by
                 // skipping if we can't tell. Chat sessions rarely collide

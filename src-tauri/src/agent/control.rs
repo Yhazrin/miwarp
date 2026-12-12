@@ -185,7 +185,7 @@ async fn get_claude_cli_info() -> Result<CliInfo, CliInfoError> {
         "[control] got {} models, {} commands, current_model={:?}",
         cli_info.models.len(),
         cli_info.commands.len(),
-        &cli_info.current_model
+        cli_info.current_model
     );
 
     Ok(cli_info)

@@ -306,10 +306,10 @@ fn build_skill_file(
     body: &str,
 ) -> String {
     let mut fm = vec![
-        format!("miwarp_skill: true"),
+        "miwarp_skill: true".to_string(),
         format!("name: \"{}\"", name.replace('\"', "'")),
         format!("description: \"{}\"", description.replace('\"', "'")),
-        format!("source: \"feishu\""),
+        "source: \"feishu\"".to_string(),
     ];
     if let Some(c) = category {
         fm.push(format!("category: \"{}\"", c.replace('\"', "'")));

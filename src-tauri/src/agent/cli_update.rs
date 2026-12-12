@@ -133,11 +133,11 @@ pub fn detect_ccswitch() -> InstallInfo {
         if let Some(info) = detect_via_appimage("cc-switch", "CC-Switch") {
             return info;
         }
-        return detect_via_path("CC-Switch");
+        detect_via_path("CC-Switch")
     }
     #[cfg(target_os = "windows")]
     {
-        return detect_via_path("CC-Switch");
+        detect_via_path("CC-Switch")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
