@@ -267,6 +267,7 @@ pub(super) fn run_import_pipeline(
         archived_at: None,
         no_session_persistence: false,
         execution_path: Some(ExecutionPath::SessionActor),
+        codex_usage: None,
         conversation_ref: Some(ConversationRef::ClaudeSession(session_id.to_string())),
         run_surface: None,
         project_desk_context: None,

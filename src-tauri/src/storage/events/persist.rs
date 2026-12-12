@@ -119,7 +119,7 @@ pub fn extract_run_usage(run_id: &str) -> Option<RawRunUsage> {
         return Some(cached);
     }
 
-    // Codex exec reports usage for this invocation, not cumulative totals.
+    // The Codex pipe adapter converts thread totals to per-turn deltas.
     let is_per_turn_cost = fs::read_to_string(super::super::run_dir(run_id).join("meta.json"))
         .ok()
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())

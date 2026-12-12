@@ -124,6 +124,7 @@ pub(crate) struct PipeRequest {
     pub cwd: String,
     pub agent: String,
     pub persist_thread: bool,
+    pub codex_checkpoint: Option<(String, crate::models::usage::CodexUsage)>,
 }
 
 impl PipeRequest {
@@ -170,6 +171,7 @@ pub(crate) async fn run_agent(
         cwd,
         agent,
         persist_thread,
+        codex_checkpoint,
     } = request;
     log::debug!(
         "[stream] run_agent: run_id={}, cmd={}, cwd={}, agent={}",
@@ -226,11 +228,8 @@ pub(crate) async fn run_agent(
         let is_structured = matches!(agent_clone.as_str(), "codex" | "opencode");
 
         if is_structured {
-            let mut parser: Box<dyn PipeStdoutParser> = if agent_clone == "opencode" {
-                Box::new(OpenCodeStdoutParser::default())
-            } else {
-                Box::<CodexStdoutParser>::default()
-            };
+            let mut codex = CodexStdoutParser::default();
+            let mut opencode = OpenCodeStdoutParser::default();
             let mut captured_session_id: Option<String> = None;
             let reader = BufReader::new(stdout);
             let mut lines = reader.lines();
@@ -272,14 +271,17 @@ pub(crate) async fn run_agent(
                 }
                 if persist_thread && agent_clone == "codex" && type_str == "thread.started" {
                     if let Some(tid) = payload.get("thread_id").and_then(|v| v.as_str()) {
-                        let tid = tid.to_string();
-                        let rid = run_id_out.clone();
-                        if let Err(e) = crate::storage::runs::with_meta(&rid, |meta| {
-                            meta.conversation_ref =
-                                Some(crate::models::ConversationRef::CodexThread(tid.clone()));
-                            Ok(())
-                        }) {
-                            log::warn!("[codex] failed to persist conversation_ref: {}", e);
+                        codex.start_thread(tid, codex_checkpoint.as_ref());
+                        if codex.checkpoint().is_none() {
+                            if let Err(e) = storage::runs::with_meta(&run_id_out, |meta| {
+                                meta.conversation_ref = Some(
+                                    crate::models::ConversationRef::CodexThread(tid.to_owned()),
+                                );
+                                meta.codex_usage = None;
+                                Ok(())
+                            }) {
+                                log::warn!("[codex] failed to persist conversation_ref: {}", e);
+                            }
                         }
                     }
                 } else if agent_clone == "opencode" {
@@ -301,7 +303,20 @@ pub(crate) async fn run_agent(
                     }
                 }
 
-                let events = parser.parse_line(&run_id_out, &payload);
+                let events = if agent_clone == "codex" {
+                    let events = codex.parse_line(&run_id_out, &payload);
+                    if persist_thread && type_str == "turn.completed" {
+                        if let Err(e) = storage::runs::with_meta(&run_id_out, |meta| {
+                            meta.codex_usage = codex.checkpoint();
+                            Ok(())
+                        }) {
+                            log::warn!("[codex] failed to save thread usage: {}", e);
+                        }
+                    }
+                    events
+                } else {
+                    opencode.parse_line(&run_id_out, &payload)
+                };
                 // Production dispatch table — every recognized variant is
                 // funneled through `dispatch_pipe_bus_event`, which is the
                 // same function the regression tests in this module exercise.

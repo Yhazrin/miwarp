@@ -505,6 +505,7 @@ mod tests {
             parent_cwd: None,
             no_session_persistence: false,
             execution_path: Some(ExecutionPath::SessionActor),
+            codex_usage: None,
             conversation_ref: None,
             run_surface: None,
             scheduled_task_id: None,

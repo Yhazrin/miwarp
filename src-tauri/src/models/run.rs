@@ -451,6 +451,9 @@ pub struct RunMeta {
     /// Unified resume identity. None = not resumable. Written by runtime events (session_init / thread.started).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_ref: Option<ConversationRef>,
+    /// Checkpoint for the Codex thread above; absent on older runs and other runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage: Option<super::usage::CodexUsage>,
     /// MiWarp surface that created this run. None means the default chat surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_surface: Option<RunSurface>,

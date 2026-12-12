@@ -116,7 +116,8 @@ pub fn create_run(
         worktree_branch: None, // Caller sets after create_run
         parent_cwd: None,      // Caller sets after create_run
         no_session_persistence,
-        execution_path: None,   // Caller sets after create_run
+        execution_path: None, // Caller sets after create_run
+        codex_usage: None,
         conversation_ref: None, // Written by runtime events (session_init / thread.started)
         run_surface: None,
         // P2-16: filled by `apply_project_desk_context` in commands/session.rs

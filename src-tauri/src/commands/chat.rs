@@ -300,6 +300,7 @@ pub async fn send_chat_message(
         cwd: run.cwd,
         agent: run.agent,
         persist_thread: !adapter_settings.no_session_persistence,
+        codex_checkpoint: conversation_id.zip(run.codex_usage),
     };
     let mut child = request.spawn().inspect_err(|error| {
         fail_pipe_turn(&app, &run_id, client_message_id.as_deref(), error);

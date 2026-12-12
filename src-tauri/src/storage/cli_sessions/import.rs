@@ -184,6 +184,7 @@ pub fn import_session(
         archived_at: None,
         no_session_persistence: false, // CLI import = normal persistent session
         execution_path: Some(crate::models::ExecutionPath::SessionActor), // CLI import = Claude session
+        codex_usage: None,
         conversation_ref: Some(crate::models::ConversationRef::ClaudeSession(
             session_id.to_string(),
         )),

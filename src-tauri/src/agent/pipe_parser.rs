@@ -1,5 +1,5 @@
 use crate::agent::codex_parser::extract_codex_delta;
-use crate::models::BusEvent;
+use crate::models::{usage::CodexUsage, BusEvent};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
@@ -38,6 +38,7 @@ pub trait PipeStdoutParser: Send {
 /// prefix keeps message anchors and tool output unique after a resume.
 pub struct CodexStdoutParser {
     turn: uuid::Uuid,
+    usage: Option<CodexUsage>,
     active_commands: HashSet<String>,
 }
 
@@ -45,12 +46,24 @@ impl Default for CodexStdoutParser {
     fn default() -> Self {
         Self {
             turn: uuid::Uuid::new_v4(),
+            usage: None,
             active_commands: HashSet::new(),
         }
     }
 }
 
 impl CodexStdoutParser {
+    /// Only restore counters for the ID the CLI actually opened.
+    pub fn start_thread(&mut self, thread_id: &str, saved: Option<&(String, CodexUsage)>) {
+        self.usage = saved
+            .filter(|(id, _)| id == thread_id)
+            .map(|(_, usage)| *usage);
+    }
+
+    pub fn checkpoint(&self) -> Option<CodexUsage> {
+        self.usage
+    }
+
     fn command(&mut self, run_id: &str, id: &str, item: &Value, completed: bool) -> Vec<BusEvent> {
         let tool_use_id = format!("{}:{id}", self.turn);
         let mut events = Vec::with_capacity(2);
@@ -115,8 +128,20 @@ impl PipeStdoutParser for CodexStdoutParser {
                 usage["input_tokens"].as_u64(),
                 usage["output_tokens"].as_u64(),
             ) {
-                // Codex includes cached tokens in input. MiWarp accounts for them separately.
+                // exec resume reports the thread's cumulative usage. Compute
+                // the current turn before separating cached and uncached input.
                 let cached = usage["cached_input_tokens"].as_u64();
+                let previous = self
+                    .usage
+                    .replace(CodexUsage {
+                        input_tokens: input,
+                        output_tokens: output,
+                        cached_input_tokens: cached.unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
+                let input = input.saturating_sub(previous.input_tokens);
+                let output = output.saturating_sub(previous.output_tokens);
+                let cached = cached.map(|n| n.saturating_sub(previous.cached_input_tokens));
                 return vec![BusEvent::UsageUpdate {
                     run_id: run_id.into(),
                     input_tokens: input.saturating_sub(cached.unwrap_or(0)),
@@ -344,6 +369,27 @@ mod tests {
             extract_codex_delta(&cmd).as_deref(),
             Some("$ pwd\n/project")
         );
+    }
+
+    #[test]
+    fn codex_resume_counts_only_tokens_since_the_previous_process() {
+        let mut first = CodexStdoutParser::default();
+        first.parse_line("run", &json!({"type":"turn.completed","usage":{"input_tokens":140, "cached_input_tokens":50, "output_tokens":9}}));
+        let saved = ("original".to_owned(), first.checkpoint().unwrap());
+        let mut resumed = CodexStdoutParser::default();
+        resumed.start_thread("other", Some(&saved));
+        assert!(resumed.checkpoint().is_none());
+        resumed.start_thread("original", Some(&saved));
+        let events = resumed.parse_line("run", &json!({"type":"turn.completed","usage":{"input_tokens":280, "cached_input_tokens":100, "output_tokens":18}}));
+        assert!(matches!(
+            events.as_slice(),
+            [BusEvent::UsageUpdate {
+                input_tokens: 90,
+                cache_read_tokens: Some(50),
+                output_tokens: 9,
+                ..
+            }]
+        ));
     }
 
     #[test]

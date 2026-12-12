@@ -214,7 +214,7 @@ jobs:
           Compress-Archive -Path $exe.FullName -DestinationPath "$exeDir/$zipName"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-build-windows
           path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.zip
@@ -253,7 +253,7 @@ jobs:
           tauriScript: npm run tauri
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-build-macos
           path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg

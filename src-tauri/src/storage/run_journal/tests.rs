@@ -52,6 +52,7 @@ fn sample_meta(id: &str, status: RunStatus) -> RunMeta {
         parent_cwd: None,
         execution_path: None,
         no_session_persistence: false,
+        codex_usage: None,
         conversation_ref: None,
         run_surface: None,
         scheduled_task_id: None,
