@@ -1,18 +1,20 @@
 use crate::agent::pipe_parser::{CodexStdoutParser, OpenCodeStdoutParser, PipeStdoutParser};
 use crate::models::{BusEvent, ChatDelta, ChatDone, RunEventType};
 use crate::process_ext::HideConsole;
+use crate::run_core::TerminalReason;
 use crate::storage;
-use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::process::Command;
+mod processes;
+pub use processes::{new_process_map, stop_process, ProcessMap};
+pub(crate) use processes::{stop_all, PipeTurn};
 
 /// Legacy realtime payload used by the page-level `PipeHandler`. Kept as
 /// a typed alias so the new dispatcher can stay decoupled from the
-/// concrete `ChatDelta { text }` shape.
+/// concrete `ChatDelta { run_id, text }` shape.
 pub type LegacyChatDelta = crate::models::ChatDelta;
 
 /// Result of dispatching a single `BusEvent` through the dispatcher.
@@ -36,17 +38,11 @@ pub enum DispatchOutcome {
     UnknownVariant(String),
 }
 
-/// Sinks that the production dispatcher writes to. Both bus_event and
-/// persist_emit are invoked for every recognized variant (the
-/// `BroadcastEmitter::persist_and_emit` sink already covers "emit to Tauri
-/// plus persist to events.jsonl plus broadcast to WS clients", so the
-/// dispatcher invokes it once per event). The `legacy_chat_delta` sink is
-/// only invoked for `BusEvent::MessageDelta` to keep back-compat with
-/// page-level `PipeHandler` consumers; other variants would confuse that
-/// listener.
+/// Observe locally for the terminal transcript, then publish exactly once.
+/// BroadcastEmitter owns disk, Tauri and WebSocket fan-out.
 pub struct DispatchSinks<'a> {
     pub on_legacy_chat_delta: &'a mut dyn FnMut(&LegacyChatDelta),
-    pub on_bus_event: &'a mut dyn FnMut(&BusEvent),
+    pub on_observe: &'a mut dyn FnMut(&BusEvent),
     pub on_persist_emit: &'a mut dyn FnMut(&BusEvent),
 }
 
@@ -59,12 +55,12 @@ pub struct DispatchSinks<'a> {
 #[allow(unreachable_patterns)]
 pub fn dispatch_pipe_bus_event(event: &BusEvent, sinks: &mut DispatchSinks<'_>) -> DispatchOutcome {
     match event {
-        BusEvent::MessageDelta { .. } => {
-            // Dual-publish path: page-level PipeHandler + bus.
-            if let BusEvent::MessageDelta { text, .. } = event {
-                (sinks.on_legacy_chat_delta)(&LegacyChatDelta { text: text.clone() });
-            }
-            (sinks.on_bus_event)(event);
+        BusEvent::MessageDelta { run_id, text, .. } => {
+            (sinks.on_legacy_chat_delta)(&LegacyChatDelta {
+                run_id: run_id.clone(),
+                text: text.clone(),
+            });
+            (sinks.on_observe)(event);
             (sinks.on_persist_emit)(event);
             DispatchOutcome::DualPublished
         }
@@ -109,7 +105,7 @@ pub fn dispatch_pipe_bus_event(event: &BusEvent, sinks: &mut DispatchSinks<'_>) 
         | BusEvent::RuntimeHealthChanged { .. }
         | BusEvent::GovernorBudgetExceeded { .. }
         | BusEvent::Raw { .. } => {
-            (sinks.on_bus_event)(event);
+            (sinks.on_observe)(event);
             (sinks.on_persist_emit)(event);
             DispatchOutcome::Published
         }
@@ -121,32 +117,76 @@ pub fn dispatch_pipe_bus_event(event: &BusEvent, sinks: &mut DispatchSinks<'_>) 
     }
 }
 
-pub type ProcessMap = Arc<Mutex<HashMap<String, Child>>>;
-
-pub fn new_process_map() -> ProcessMap {
-    Arc::new(Mutex::new(HashMap::new()))
+pub(crate) struct PipeRequest {
+    pub run_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub agent: String,
+    pub persist_thread: bool,
 }
 
-pub async fn run_agent(
+impl PipeRequest {
+    /// The caller commits Dispatched only after the OS has accepted the child.
+    pub(crate) fn spawn(&self) -> Result<tokio::process::Child, String> {
+        Command::new(&self.command)
+            .args(&self.args)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("PATH", crate::agent::claude_stream::augmented_path())
+            .env("MIWARP_TASK_ID", &self.run_id)
+            .env("MIWARP_RUN_ID", &self.run_id)
+            .env_remove("CLAUDECODE")
+            .hide_console()
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!(
+                        "Command \"{}\" not found. Is {} CLI installed and in your PATH?",
+                        self.command, self.agent
+                    )
+                } else {
+                    e.to_string()
+                };
+                log::error!("[stream] spawn failed: {}", msg);
+                msg
+            })
+    }
+}
+
+pub(crate) async fn run_agent(
     app: AppHandle,
-    process_map: ProcessMap,
-    run_id: String,
-    command: String,
-    args: Vec<String>,
-    cwd: String,
-    agent: String,
-) -> Result<(), String> {
-    log::debug!(
-        "[stream] run_agent: run_id={}, cmd={}, args={:?}, cwd={}, agent={}",
+    turn: &mut PipeTurn,
+    request: PipeRequest,
+    mut child: tokio::process::Child,
+) -> Result<TerminalReason, String> {
+    let PipeRequest {
         run_id,
         command,
-        args,
+        args: _,
+        cwd,
+        agent,
+        persist_thread,
+    } = request;
+    log::debug!(
+        "[stream] run_agent: run_id={}, cmd={}, cwd={}, agent={}",
+        run_id,
+        command,
         cwd,
         agent
     );
 
+    let writer = app
+        .state::<Arc<storage::events::EventWriter>>()
+        .inner()
+        .clone();
+    let writer_out = writer.clone();
+    let writer_err = writer.clone();
     let emit_run_event = |rt: RunEventType, payload: serde_json::Value| {
-        if let Err(e) = storage::events::append_event(&run_id, rt, payload) {
+        if let Err(e) = writer.append_event(&run_id, rt, payload) {
             log::warn!(
                 "[stream] failed to append event for run_id={}: {}",
                 run_id,
@@ -158,46 +198,16 @@ pub async fn run_agent(
     emit_run_event(
         RunEventType::System,
         serde_json::json!({
-            "message": format!("Started {} {}", command, args.join(" ")),
+            "message": format!("Started {}", command),
             "source": "ui_chat"
         }),
     );
-
-    let mut child = Command::new(&command)
-        .args(&args)
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("MIWARP_TASK_ID", &run_id)
-        .env("MIWARP_RUN_ID", &run_id)
-        .env_remove("CLAUDECODE")
-        .hide_console()
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "Command \"{}\" not found. Is {} CLI installed and in your PATH?",
-                    command, agent
-                )
-            } else {
-                e.to_string()
-            };
-            log::error!("[stream] spawn failed: {}", msg);
-            msg
-        })?;
 
     let pid = child.id().unwrap_or(0);
     log::debug!("[stream] spawned process: run_id={}, pid={}", run_id, pid);
 
     let stdout = child.stdout.take().ok_or("stdout not piped")?;
     let stderr = child.stderr.take().ok_or("stderr not piped")?;
-
-    {
-        let mut map = process_map.lock().await;
-        map.insert(run_id.clone(), child);
-    }
 
     let run_id_out = run_id.clone();
     let run_id_err = run_id.clone();
@@ -206,24 +216,27 @@ pub async fn run_agent(
         .state::<Arc<crate::web_server::broadcaster::BroadcastEmitter>>()
         .inner()
         .clone();
-    let agent_clone = agent.clone();
+    let agent_clone = agent;
+    let out_bus = bus_emitter.clone();
 
     let stdout_handle = tokio::spawn(async move {
         let mut assistant_text = String::new();
+        let mut completed_text = String::new();
+        let mut turn_error = None;
         let is_structured = matches!(agent_clone.as_str(), "codex" | "opencode");
 
         if is_structured {
             let mut parser: Box<dyn PipeStdoutParser> = if agent_clone == "opencode" {
                 Box::new(OpenCodeStdoutParser::default())
             } else {
-                Box::new(CodexStdoutParser)
+                Box::<CodexStdoutParser>::default()
             };
             let mut captured_session_id: Option<String> = None;
             let reader = BufReader::new(stdout);
             let mut lines = reader.lines();
 
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Err(e) = storage::events::append_event(
+                if let Err(e) = writer_out.append_event(
                     &run_id_out,
                     RunEventType::Stdout,
                     serde_json::json!({ "text": line, "source": "ui_chat" }),
@@ -248,10 +261,18 @@ pub async fn run_agent(
                 };
                 let type_str = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
-                if agent_clone == "codex" && type_str == "thread.started" {
+                if type_str == "turn.failed" || (agent_clone == "opencode" && type_str == "error") {
+                    turn_error = Some(
+                        payload["error"]["message"]
+                            .as_str()
+                            .or_else(|| payload["error"]["data"]["message"].as_str())
+                            .unwrap_or("Turn failed")
+                            .to_owned(),
+                    );
+                }
+                if persist_thread && agent_clone == "codex" && type_str == "thread.started" {
                     if let Some(tid) = payload.get("thread_id").and_then(|v| v.as_str()) {
                         let tid = tid.to_string();
-                        captured_session_id = Some(tid.clone());
                         let rid = run_id_out.clone();
                         if let Err(e) = crate::storage::runs::with_meta(&rid, |meta| {
                             meta.conversation_ref =
@@ -291,31 +312,29 @@ pub async fn run_agent(
                 // Tauri `bus-event` (SessionStore / EventMiddleware) +
                 // persist+emit (events.jsonl + WS broadcast).
                 {
-                    let app_out = app_out.clone();
-                    let bus_emitter = bus_emitter.clone();
-                    let run_id_out = run_id_out.clone();
                     let mut legacy_chat_delta = |delta: &LegacyChatDelta| {
                         let _ = app_out.emit("chat-delta", delta);
                     };
-                    let mut bus_event = |ev: &BusEvent| {
-                        let _ = app_out.emit("bus-event", ev);
+                    let mut observe = |ev: &BusEvent| match ev {
+                        BusEvent::MessageDelta { text, .. } => assistant_text.push_str(text),
+                        BusEvent::MessageComplete { text, .. } => {
+                            assistant_text.clear();
+                            if !completed_text.is_empty() {
+                                completed_text.push_str("\n\n");
+                            }
+                            completed_text.push_str(text);
+                        }
+                        _ => {}
                     };
                     let mut persist_emit = |ev: &BusEvent| {
-                        bus_emitter.persist_and_emit(&run_id_out, ev);
+                        out_bus.persist_and_emit(&run_id_out, ev);
                     };
                     let mut sinks = DispatchSinks {
                         on_legacy_chat_delta: &mut legacy_chat_delta,
-                        on_bus_event: &mut bus_event,
+                        on_observe: &mut observe,
                         on_persist_emit: &mut persist_emit,
                     };
                     for event in &events {
-                        // Stream-local side effect: accumulate assistant text
-                        // for the trailing RunStatus emission. Lives here
-                        // (not inside dispatcher) so the dispatcher stays
-                        // pure / sink-driven.
-                        if let BusEvent::MessageDelta { text, .. } = event {
-                            assistant_text.push_str(text);
-                        }
                         let outcome = dispatch_pipe_bus_event(event, &mut sinks);
                         if let DispatchOutcome::UnknownVariant(name) = outcome {
                             log::warn!(
@@ -340,7 +359,7 @@ pub async fn run_agent(
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&buf[..n]).to_string();
                         assistant_text.push_str(&text);
-                        if let Err(e) = storage::events::append_event(
+                        if let Err(e) = writer_out.append_event(
                             &run_id_out,
                             RunEventType::Stdout,
                             serde_json::json!({ "text": text, "source": "ui_chat" }),
@@ -355,14 +374,20 @@ pub async fn run_agent(
                                 "text": text
                             }),
                         );
-                        let _ = app_out.emit("chat-delta", ChatDelta { text });
+                        let _ = app_out.emit(
+                            "chat-delta",
+                            ChatDelta {
+                                run_id: run_id_out.clone(),
+                                text,
+                            },
+                        );
                     }
                     Err(_) => break,
                 }
             }
         }
 
-        assistant_text
+        (assistant_text, completed_text, turn_error)
     });
 
     let app_err = app.clone();
@@ -371,9 +396,11 @@ pub async fn run_agent(
         let reader = BufReader::new(stderr);
         let mut lines = reader.lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            stderr_text.push_str(&line);
-            stderr_text.push('\n');
-            if let Err(e) = storage::events::append_event(
+            if !line.trim().is_empty() {
+                stderr_text.clear();
+                stderr_text.push_str(&line[..line.floor_char_boundary(1024)]);
+            }
+            if let Err(e) = writer_err.append_event(
                 &run_id_err,
                 RunEventType::Stderr,
                 serde_json::json!({ "text": line, "source": "ui_chat" }),
@@ -392,26 +419,69 @@ pub async fn run_agent(
         stderr_text
     });
 
-    let assistant_text = stdout_handle.await.unwrap_or_default();
-    let _stderr_text = stderr_handle.await.unwrap_or_default();
-
-    let removed_child = {
-        let mut map = process_map.lock().await;
-        map.remove(&run_id)
-    };
-    let exit_code = if let Some(mut child) = removed_child {
-        match child.wait().await {
-            Ok(status) => status.code().unwrap_or(1),
-            Err(_) => 1,
+    // A descendant can keep a pipe open even after the CLI exits. Keep stop
+    // responsive until *both* readers have drained, not just until wait().
+    let stop_stdout = stdout_handle.abort_handle();
+    let stop_stderr = stderr_handle.abort_handle();
+    let drain = async { tokio::join!(stdout_handle, stderr_handle) };
+    tokio::pin!(drain);
+    let status = tokio::select! {
+        result = child.wait() => Some(result),
+        _ = turn.cancelled() => {
+            let _ = child.kill().await;
+            None
         }
-    } else {
-        -1
+    };
+    let readers = tokio::select! {
+        biased;
+        _ = turn.cancelled() => {
+            stop_stdout.abort();
+            stop_stderr.abort();
+            let _ = drain.await;
+            None
+        },
+        result = &mut drain => Some(result),
+    };
+    let (exit_code, assistant_text, completed_text, turn_error, stderr) = match (status, readers) {
+        (Some(status), Some((out, err))) => {
+            let code = status.map_err(|e| e.to_string())?.code().unwrap_or(1);
+            let (pending, completed, error) = out.map_err(|e| e.to_string())?;
+            (
+                code,
+                pending,
+                completed,
+                error,
+                err.map_err(|e| e.to_string())?,
+            )
+        }
+        _ => (-1, String::new(), String::new(), None, String::new()),
     };
 
-    if !assistant_text.trim().is_empty() {
+    // The raw transcript supports history previews. Only delta-only clients
+    // still need a synthetic MessageComplete to commit their streaming text.
+    let transcript = if completed_text.is_empty() {
+        &assistant_text
+    } else {
+        &completed_text
+    };
+    if !transcript.trim().is_empty() {
         emit_run_event(
             RunEventType::Assistant,
-            serde_json::json!({ "text": assistant_text.trim(), "source": "ui_chat" }),
+            serde_json::json!({ "text": transcript.trim(), "source": "ui_chat", "on_bus": true }),
+        );
+    }
+    if !assistant_text.trim().is_empty() {
+        bus_emitter.persist_and_emit(
+            &run_id,
+            &BusEvent::MessageComplete {
+                run_id: run_id.clone(),
+                message_id: uuid::Uuid::new_v4().to_string(),
+                text: assistant_text.trim().to_owned(),
+                parent_tool_use_id: None,
+                model: None,
+                stop_reason: None,
+                message_usage: None,
+            },
         );
     }
 
@@ -419,68 +489,68 @@ pub async fn run_agent(
         "[stream] process exited: run_id={}, exit_code={}, output_len={}",
         run_id,
         exit_code,
-        assistant_text.len()
+        transcript.len()
     );
 
-    if exit_code == 0 {
-        if let Err(e) = storage::runs::update_status(
-            &run_id,
-            crate::models::RunStatus::Completed,
-            Some(0),
+    use crate::models::RunStatus;
+    let (state, status, reason, error) = match exit_code {
+        -1 => (
+            "stopped",
+            RunStatus::Stopped,
+            TerminalReason::UserStopped,
             None,
-        ) {
-            log::warn!("[stream] failed to update status to Completed: {}", e);
-        }
-    } else if exit_code == -1 {
-        if let Err(e) = storage::runs::update_status(
-            &run_id,
-            crate::models::RunStatus::Stopped,
+        ),
+        0 if turn_error.is_none() => (
+            "completed",
+            RunStatus::Completed,
+            TerminalReason::Completed,
             None,
-            Some("Stopped by user".to_string()),
-        ) {
-            log::warn!("[stream] failed to update status to Stopped: {}", e);
+        ),
+        _ => {
+            let message = turn_error.unwrap_or_else(|| {
+                if stderr.is_empty() {
+                    format!("Exit code {exit_code}")
+                } else {
+                    stderr
+                }
+            });
+            (
+                "failed",
+                RunStatus::Failed,
+                TerminalReason::SpawnFailed {
+                    message: message.clone(),
+                },
+                Some(message),
+            )
         }
-    } else if let Err(e) = storage::runs::update_status(
-        &run_id,
-        crate::models::RunStatus::Failed,
-        Some(exit_code),
-        Some(format!("Exit code {}", exit_code)),
-    ) {
-        log::warn!("[stream] failed to update status to Failed: {}", e);
+    };
+    let code = (exit_code != -1).then_some(exit_code);
+    if let Err(e) = storage::runs::update_status(&run_id, status, code, error.clone()) {
+        log::warn!("[stream] failed to update status to {}: {}", state, e);
     }
-
     emit_run_event(
         RunEventType::System,
         serde_json::json!({ "message": format!("Process exited with code {}", exit_code), "source": "ui_chat" }),
     );
-
+    bus_emitter.persist_and_emit(
+        &run_id,
+        &BusEvent::RunState {
+            run_id: run_id.clone(),
+            state: state.into(),
+            exit_code: code,
+            error: error.clone(),
+        },
+    );
     let _ = app.emit(
         "chat-done",
         ChatDone {
-            ok: exit_code == 0,
+            run_id,
+            ok: matches!(reason, TerminalReason::Completed),
             code: exit_code,
-            error: None,
+            error,
         },
     );
-
-    Ok(())
-}
-
-pub async fn stop_process(process_map: &ProcessMap, run_id: &str) -> bool {
-    log::debug!("[stream] stop_process: run_id={}", run_id);
-    let removed = {
-        let mut map = process_map.lock().await;
-        map.remove(run_id)
-    };
-    if let Some(mut child) = removed {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        log::debug!("[stream] stop_process: killed run_id={}", run_id);
-        true
-    } else {
-        log::debug!("[stream] stop_process: no process for run_id={}", run_id);
-        false
-    }
+    Ok(reason)
 }
 
 #[cfg(test)]
@@ -521,7 +591,7 @@ mod tests {
             };
             let mut sinks = DispatchSinks {
                 on_legacy_chat_delta: &mut legacy_cb,
-                on_bus_event: &mut bus_cb,
+                on_observe: &mut bus_cb,
                 on_persist_emit: &mut persist_cb,
             };
             dispatch_pipe_bus_event(event, &mut sinks)
@@ -1079,7 +1149,7 @@ mod tests {
     /// reaches the bus sink.
     #[test]
     fn dispatch_pipe_bus_event_round_trips_through_parsers() {
-        let mut codex = CodexStdoutParser;
+        let mut codex = CodexStdoutParser::default();
         let mut opencode = OpenCodeStdoutParser::default();
         let run_id = "run-p0-4-roundtrip";
 
@@ -1173,7 +1243,7 @@ mod tests {
     #[test]
     fn message_delta_dual_publishes_chat_delta_and_bus_event() {
         let spy = SpySinks::default();
-        let mut parser = CodexStdoutParser;
+        let mut parser = CodexStdoutParser::default();
         let events = parser.parse_line(
             "run-1",
             &serde_json::json!({

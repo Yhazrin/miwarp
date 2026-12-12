@@ -41,14 +41,14 @@ impl RuntimeAdapter for CodexAdapter {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             supports_streaming: true,
-            supports_resume: false,
+            supports_resume: true,
             supports_fork: false,
             supports_permission_requests: false,
             supports_tool_calls: true,
             supports_usage: true,
             supports_thinking: false,
-            supports_attachments: false,
-            supports_images: false,
+            supports_attachments: true,
+            supports_images: true,
             supports_mcp: false,
             supports_skills: false,
             supports_remote_execution: false,
@@ -77,10 +77,19 @@ impl RuntimeAdapter for CodexAdapter {
         let version = run_probe(&binary, &["--version"], 10_000)
             .ok()
             .and_then(|raw| super::super::adapter::parse_version_line(&raw));
-        let auth = if std::env::var("OPENAI_API_KEY").is_ok() {
+        let auth = if std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
             AuthState::Authenticated
         } else {
-            AuthState::Missing
+            // ChatGPT logins do not set an API key. Never log the login status payload.
+            match tauri::async_runtime::block_on(super::super::adapter::probe_output(
+                &binary,
+                &["login", "status"],
+                5_000,
+            )) {
+                Ok(status) if status.status.success() => AuthState::Authenticated,
+                Ok(status) if status.status.code() == Some(1) => AuthState::Missing,
+                _ => AuthState::Unknown,
+            }
         };
 
         RuntimeSnapshot {

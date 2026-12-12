@@ -6,7 +6,6 @@
  */
 
 import type { SessionStore } from "$lib/stores/session-store.svelte";
-import { sessionStore as defaultSessionStore } from "$lib/stores";
 import {
   splitWorkspaceStore,
   type AddPaneOptions,
@@ -33,25 +32,8 @@ export interface SplitWorkspaceLifecycleDeps {
 }
 
 let deps: SplitWorkspaceLifecycleDeps | null = null;
-let xtermRefGetter: (() => XtermLike | undefined) | null = null;
 /** Guards chat `$effect` while we mutate URL + store in one transaction. */
 let urlSyncLock = false;
-
-/** Called once from root layout — pointer-drag split depends on this. */
-export function initSplitWorkspaceLifecycle(
-  partial: Omit<SplitWorkspaceLifecycleDeps, "getSessionStore" | "getXtermRef">,
-): void {
-  deps = {
-    ...partial,
-    getSessionStore: () => defaultSessionStore,
-    getXtermRef: () => xtermRefGetter?.() ?? undefined,
-  };
-}
-
-/** Chat page wires the live xterm ref when mounted. */
-export function setSplitWorkspaceXtermRef(getter: (() => XtermLike | undefined) | null): void {
-  xtermRefGetter = getter;
-}
 
 export function registerSplitWorkspaceLifecycle(next: SplitWorkspaceLifecycleDeps): void {
   deps = next;
@@ -59,7 +41,6 @@ export function registerSplitWorkspaceLifecycle(next: SplitWorkspaceLifecycleDep
 
 export function unregisterSplitWorkspaceLifecycle(): void {
   deps = null;
-  xtermRefGetter = null;
 }
 
 export function isSplitUrlSyncLocked(): boolean {
@@ -123,7 +104,7 @@ async function loadPane(pane: PaneState): Promise<void> {
   const sessionStore = d.getSessionStore();
   // Capture store-wide gen at call site; discard post-await if user
   // switched panes while we were waiting.
-  const ctx = { switchGeneration: splitWorkspaceStore.switchGeneration };
+  const ctx = splitWorkspaceStore;
   if (pane.runtimeState === "active") {
     const currentId = sessionStore.run?.id;
     if (currentId === pane.runId && sessionStore.timeline.length > 0) {
@@ -248,7 +229,7 @@ export async function addSplitPane(runId: string, opts: AddPaneOptions = {}): Pr
       d.getSessionStore(),
       leaving,
       pane,
-      { switchGeneration: splitWorkspaceStore.switchGeneration },
+      splitWorkspaceStore,
       d.getXtermRef(),
     );
     return;
@@ -269,7 +250,7 @@ export async function activateSplitPane(paneId: PaneId): Promise<void> {
     d.getSessionStore(),
     leaving,
     entering,
-    { switchGeneration: splitWorkspaceStore.switchGeneration },
+    splitWorkspaceStore,
     d.getXtermRef(),
   );
 }
@@ -296,7 +277,7 @@ export async function closeSplitPane(paneId: PaneId): Promise<void> {
       await splitPaneSessionAdapter.activate(
         d.getSessionStore(),
         nextActive,
-        { switchGeneration: splitWorkspaceStore.switchGeneration },
+        splitWorkspaceStore,
         d.getXtermRef(),
       );
     }
@@ -426,10 +407,5 @@ export async function refreshInactivePaneSnapshot(paneId: PaneId): Promise<void>
   if (!pane) return;
   if (pane.runtimeState !== "inactive") return;
   if (!pane.cachedSnapshot) return;
-  await splitPaneSessionAdapter.fetchSnapshot(
-    d.getSessionStore(),
-    pane,
-    { switchGeneration: splitWorkspaceStore.switchGeneration },
-    true,
-  );
+  await splitPaneSessionAdapter.fetchSnapshot(d.getSessionStore(), pane, splitWorkspaceStore, true);
 }

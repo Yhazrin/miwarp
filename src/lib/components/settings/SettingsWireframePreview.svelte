@@ -102,16 +102,17 @@
       ></span>
       <span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-sm bg-muted-foreground/28"></span>
     {:else if variant === "window-material-header"}
-      <span class="absolute bottom-0 left-0 top-0 w-3 bg-muted-foreground/12"></span>
-      <span class="absolute left-0 right-0 top-0 h-3 bg-primary/25 backdrop-blur-[1px]"></span>
-      <span class="absolute bottom-1.5 left-4 right-1.5 h-2 rounded-sm bg-muted-foreground/14"
+      <span class="absolute bottom-0 left-0 top-0 w-3 bg-primary/[0.12] backdrop-blur-[1px]"></span>
+      <span class="absolute left-1 top-4 h-1 w-1 rounded-full bg-muted-foreground/30"></span>
+      <span class="absolute left-1 top-6 h-1 w-1 rounded-full bg-muted-foreground/[0.22]"></span>
+      <span class="absolute bottom-1.5 left-4 right-1.5 h-2 rounded-sm bg-muted-foreground/[0.14]"
       ></span>
     {:else if variant === "window-material-sidebar"}
-      <span class="absolute bottom-0 left-0 top-0 w-3 bg-primary/22 backdrop-blur-[1px]"></span>
-      <span class="absolute bottom-1.5 left-4 right-1.5 h-2 rounded-sm bg-muted-foreground/14"
+      <span class="absolute bottom-0 left-0 top-0 w-3 bg-primary/[0.22] backdrop-blur-[1px]"></span>
+      <span class="absolute bottom-1.5 left-4 right-1.5 h-2 rounded-sm bg-muted-foreground/[0.14]"
       ></span>
       <span class="absolute left-1 top-4 h-1 w-1 rounded-full bg-muted-foreground/30"></span>
-      <span class="absolute left-1 top-6 h-1 w-1 rounded-full bg-muted-foreground/22"></span>
+      <span class="absolute left-1 top-6 h-1 w-1 rounded-full bg-muted-foreground/[0.22]"></span>
     {:else if variant === "icon-rail-on"}
       <span class="absolute bottom-0 left-0 top-0 w-2.5 bg-muted-foreground/16"></span>
       <span class="absolute left-0.5 top-1.5 h-1 w-1 rounded-[2px] bg-primary/70"></span>

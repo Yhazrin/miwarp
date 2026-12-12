@@ -19,6 +19,7 @@
     onModelChange,
     onEffortChange,
     onOpenChange,
+    onRefresh,
   }: {
     open?: boolean;
     model?: string;
@@ -34,7 +35,17 @@
     onModelChange?: (model: string) => void;
     onEffortChange?: (effort: string) => void;
     onOpenChange?: (open: boolean) => void;
+    onRefresh?: () => Promise<boolean>;
   } = $props();
+
+  let refreshing = $state(false);
+  let refreshFailed = $state(false);
+  async function refresh() {
+    if (!onRefresh || refreshing) return;
+    refreshing = true;
+    refreshFailed = !(await onRefresh());
+    refreshing = false;
+  }
 
   let modelFilter = $state("");
   let modelFilterEl: HTMLInputElement | undefined = $state();
@@ -114,6 +125,30 @@
       />
     </button>
   {/snippet}
+  {#if onRefresh}
+    <div class="flex items-center justify-between border-b border-border/25 px-3 py-2 text-xs">
+      <button
+        type="button"
+        class="rounded-md px-2 py-1 hover:bg-muted/45"
+        class:text-primary={!model}
+        aria-pressed={!model}
+        onclick={() => selectModel("")}>{t("modelPicker_cliDefault")}</button
+      >
+      <button
+        type="button"
+        class="rounded-md px-2 py-1 text-muted-foreground hover:bg-muted/45 disabled:opacity-50"
+        disabled={refreshing}
+        onclick={refresh}
+      >
+        {refreshing ? t("modelPicker_loading") : t("modelPicker_refresh")}
+      </button>
+    </div>
+    {#if refreshFailed}
+      <p role="status" class="px-3 py-2 text-xs text-muted-foreground">
+        {t("modelPicker_unavailable")}
+      </p>
+    {/if}
+  {/if}
   {#if showModelFilter}
     <div class="shrink-0 border-b border-border/25 px-2.5 py-2">
       <input
@@ -127,7 +162,13 @@
   {/if}
   <div class="min-h-0 flex-1 overflow-y-auto p-1.5 [scrollbar-width:thin]">
     {#if filteredModels.length === 0}
-      <EmptyState iconName="search" title={t("modelFilter_noResults")} class="py-4" />
+      <EmptyState
+        iconName="search"
+        title={onRefresh && !models.length
+          ? t("modelPicker_noCatalog")
+          : t("modelFilter_noResults")}
+        class="py-4"
+      />
     {/if}
     {#each filteredModels as m (m.value)}
       <button
@@ -169,7 +210,21 @@
               >— {currentModelInfo?.displayName ?? model}</span
             >{/if}
         </div>
-        <div class="flex gap-1">
+        <div class="flex flex-wrap gap-1">
+          {#if onRefresh}
+            <button
+              type="button"
+              class="rounded-[10px] px-2 py-1.5 text-xs {effort
+                ? 'bg-muted/35 hover:bg-muted/55'
+                : 'bg-primary text-primary-foreground'}"
+              aria-pressed={!effort}
+              onclick={() => onEffortChange("")}
+            >
+              {t("modelPicker_defaultEffort")}{currentModelInfo?.defaultEffort
+                ? " · " + currentModelInfo.defaultEffort
+                : ""}
+            </button>
+          {/if}
           {#each effortLevels as level (level)}
             <button
               type="button"
@@ -179,6 +234,7 @@
                 : effort === level
                   ? 'bg-primary font-medium text-primary-foreground shadow-sm'
                   : 'bg-muted/35 text-muted-foreground hover:bg-muted/55 hover:text-foreground'}"
+              aria-pressed={effort === level}
               disabled={effortDisabled}
               onclick={() => onEffortChange(level)}>{level}</button
             >

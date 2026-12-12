@@ -370,27 +370,25 @@ pub async fn stop_run_inner(
     sessions: ActorSessionMap,
     process_map: crate::agent::stream::ProcessMap,
 ) -> Result<bool, String> {
-    // Try actor session first (primary mode)
-    let actor_stopped = super::session::stop_actor(&sessions, &id)
-        .await
-        .unwrap_or(false);
-
-    if actor_stopped {
-        log::debug!("[runs] stop_run_inner: stopped actor session for id={}", id);
-    } else {
-        // Fall through to pipe mode (Codex)
-        crate::agent::stream::stop_process(&process_map, &id).await;
+    let actor_stopped = super::session::stop_actor(&sessions, &id).await?;
+    if !actor_stopped {
+        // The pipe owner writes the terminal status before releasing its slot.
+        // A second, late write here could mark the next turn as stopped.
+        if crate::agent::stream::stop_process(&process_map, &id).await {
+            return Ok(true);
+        }
+        if !storage::runs::get_run(&id)
+            .is_some_and(|run| matches!(run.status, RunStatus::Running | RunStatus::Pending))
+        {
+            return Ok(false);
+        }
     }
-
-    // Update status regardless of which path stopped the process
-    if let Err(e) = storage::runs::update_status(
+    storage::runs::update_status(
         &id,
         RunStatus::Stopped,
         None,
-        Some("Stopped by user".to_string()),
-    ) {
-        log::warn!("[runs] stop_run_inner: failed to update status: {}", e);
-    }
+        Some("Stopped by user".into()),
+    )?;
     Ok(true)
 }
 

@@ -25,7 +25,7 @@ use tokio::time::sleep;
 use super::cdp_client::CdpClient;
 use super::chrome_process::{ChromeConfig, ChromeProcess};
 use super::profile_manager::ProfileManager;
-use super::runtime_registry::{BrowserRuntime, BrowserRuntimeRegistry};
+use super::runtime_registry::BrowserRuntimeRegistry;
 use crate::storage::data_dir;
 
 async fn ensure_chrome_or_skip() -> bool {

@@ -100,10 +100,12 @@ function checkStaticGates() {
   // Acceptable: a comment that references it, or `from "$lib/stores"`
   // that re-exports it transitively. We only flag the *direct* import
   // because that's the part tree-shaking can't undo.
-  if (/^\s*import\s+\{[^}]*\bsessionStore\b[^}]*\}\s+from\s+["']\$lib\/stores["']/m.test(layoutSrc)) {
+  if (
+    /^\s*import\s+\{[^}]*\bsessionStore\b[^}]*\}\s+from\s+["']\$lib\/stores["']/m.test(layoutSrc)
+  ) {
     recordViolation(
       "static:root-imports-session-store",
-      "src/routes/+layout.svelte still has `import { sessionStore } from \"$lib/stores\"`. " +
+      'src/routes/+layout.svelte still has `import { sessionStore } from "$lib/stores"`. ' +
         "Use getActiveSessionIdentity() from $lib/utils/active-session instead.",
     );
   }
@@ -128,10 +130,14 @@ function checkStaticGates() {
     recordViolation(
       "static:teams-eager-load",
       "createTeamSubscription(teamStore, () => true) is unconditional. " +
-        "Gate on `() => $page.url.pathname.startsWith(\"/teams\")` or similar.",
+        'Gate on `() => $page.url.pathname.startsWith("/teams")` or similar.',
     );
   }
-  if (/runsSidebarStore\.loadRuns\s*\(\s*\)\s*;[\s\S]{0,40}?runsSidebarStore\.startPoll\s*\(\s*\)/.test(layoutSrc)) {
+  if (
+    /runsSidebarStore\.loadRuns\s*\(\s*\)\s*;[\s\S]{0,40}?runsSidebarStore\.startPoll\s*\(\s*\)/.test(
+      layoutSrc,
+    )
+  ) {
     recordViolation(
       "static:runs-eager-poll",
       "runsSidebarStore.loadRuns() + startPoll() run unconditionally in root. " +
@@ -200,93 +206,35 @@ function findViteManifest() {
   return null;
 }
 
-// SvelteKit's Vite manifest keys client chunks by a numeric node index
-// (`.svelte-kit/generated/client-optimized/nodes/<N>.js`), NOT by source
-// path. To map a route we want to budget back to a manifest entry we read
-// the server-side `nodes/*.js` shims, each of which exposes a
-// `component = async () => import("../entries/pages/<route>/_...")`
-// pointing at the route that node serves. That mapping is stable across
-// rebuilds for as long as SvelteKit's server-build shape stays the same.
-function buildRouteNodeMap() {
-  const nodesDir = join(REPO_ROOT, ".svelte-kit", "output", "server", "nodes");
-  if (!existsSync(nodesDir)) return null;
-  const routeToNode = new Map();
-  const nodeToRoute = new Map();
-  for (const name of readdirSync(nodesDir)) {
-    const m = /^(\d+)\.js$/.exec(name);
-    if (!m) continue;
-    const idx = Number(m[1]);
-    const src = readText(join(nodesDir, name));
-    if (src == null) continue;
-    const cm = /component\s*=\s*async\s*\(\s*\)\s*=>\s*[^\n]*import\(\s*['"]\.\.\/entries\/pages\/([^'"]+)['"]/.exec(
-      src,
-    );
-    if (!cm) continue;
-    const raw = cm[1]; // e.g. "_layout.svelte.js" or "chat/_page.svelte.js"
-    const route = raw
-      .replace(/\.(?:svelte|layout|page)\.js$/, "")
-      .replace(/\.(?:layout|page)$/, "")
-      .replace(/^_$/, "")
-      .replace(/_layout$/, "+layout")
-      .replace(/_page$/, "+page")
-      .replace(/_error$/, "+error")
-      .replace(/\[(\w+)_]/g, "[$1]"); // scheduled-tasks/_taskId_/ -> scheduled-tasks/[taskId]/
-    routeToNode.set(route, idx);
-    nodeToRoute.set(idx, route);
+// With SSR disabled the server nodes have no component import. Resolve the
+// same generated client modules Vite built, never a hard-coded node number.
+function routeEntries(manifest) {
+  const result = new Map();
+  for (const [key, entry] of Object.entries(manifest)) {
+    const src = entry.src || key;
+    const direct = /^src\/routes\/(.+)\.svelte$/.exec(src);
+    if (direct) result.set(direct[1], entry);
+    if (!/^\.svelte-kit\/generated\/client(?:-optimized)?\/nodes\/\d+\.js$/.test(src)) continue;
+    const node = readText(join(REPO_ROOT, src));
+    const route = /from\s+["'][^"']*\/src\/routes\/([^"']+)\.svelte["']/.exec(node ?? "");
+    if (route) result.set(route[1], entry);
   }
-  return { routeToNode, nodeToRoute };
+  return result;
 }
 
-// Resolves a route (`+layout`, `chat/+page`, `personal/+page`, ...) to
-// its client-side manifest entry by walking the route→node map. The
-// fallback `hint` substring lets older callers still match by file path
-// if SvelteKit ever switches manifest shape back.
-function pickChunkForRoute(manifest, routeNodeMap, route, hint) {
-  if (routeNodeMap) {
-    const idx = routeNodeMap.routeToNode.get(route);
-    if (idx != null) {
-      const key = `.svelte-kit/generated/client-optimized/nodes/${idx}.js`;
-      if (manifest[key]) return manifest[key];
-    }
-  }
-  // Legacy fallback for non-SvelteKit builds: match by source-path hint.
-  if (hint) {
-    for (const key of Object.keys(manifest)) {
-      if (key.includes(hint) && (key.endsWith("+page.svelte") || key.endsWith("+layout.svelte"))) {
-        return manifest[key];
-      }
-    }
-  }
-  return null;
-}
-
-// In SvelteKit's client manifest, `meta.file` is the path to the chunk
-// (`_app/immutable/nodes/0.HASH.js`) and `meta.imports` are bare chunk
-// names (`_VkLTHpG6.js`) that double as top-level keys of the manifest
-// object. So traversal has to walk by manifest key, not by `file`.
-function totalGzipForEntry(manifest, entry) {
-  const seen = new Set();
-  const stack = [entry]; // entry is a manifest entry; we use its key as identity
-  let total = 0;
-  while (stack.length > 0) {
+function staticFiles(manifest, entry) {
+  const files = new Set();
+  const stack = [entry];
+  while (stack.length) {
     const current = stack.pop();
-    const key = current.src || current.file;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (current.file) {
-      const full = join(BUILD_DIR, current.file);
-      if (existsSync(full)) {
-        total += gzipSize(readFileSync(full));
-      }
-    }
-    if (Array.isArray(current.imports)) {
-      for (const imp of current.imports) {
-        const next = manifest[imp];
-        if (next) stack.push(next);
-      }
+    if (files.has(current.file)) continue;
+    files.add(current.file);
+    for (const ref of current.imports ?? []) {
+      if (manifest[ref]) stack.push(manifest[ref]);
+      else recordViolation("runtime:manifest", "missing import " + ref);
     }
   }
-  return total;
+  return files;
 }
 
 function checkRuntimeGates() {
@@ -299,67 +247,38 @@ function checkRuntimeGates() {
     process.exit(2);
   }
   const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
-  const routeNodeMap = buildRouteNodeMap();
-  if (!routeNodeMap) {
-    recordWarning(
-      "runtime:route-map",
-      "could not read .svelte-kit/output/server/nodes/*.js; route mapping will fall back to substring matching",
+  const entries = routeEntries(manifest);
+  const root = new Set();
+  const sizes = new Map();
+  // The 220 KiB shell is paid once. A route's 15 KiB budget covers all
+  // additional static JS, not just its own node. Also print cold totals.
+  for (const [name, route, limit] of [
+    ["root", "+layout", 220],
+    ["personal", "personal/+page", 15],
+    ["explorer", "explorer/+page", 15],
+    ["chat", "chat/+page", null],
+  ]) {
+    const entry = entries.get(route);
+    const label = "runtime:" + name + "-bundle";
+    if (!entry) {
+      recordViolation(label, "route missing in client manifest: " + route);
+      continue;
+    }
+    const files = staticFiles(manifest, entry);
+    let bytes = 0;
+    for (const file of files) {
+      if (!sizes.has(file)) sizes.set(file, gzipSize(readFileSync(join(BUILD_DIR, file))));
+      if (!root.has(file)) bytes += sizes.get(file);
+      if (name === "root") root.add(file);
+    }
+    const cold = [...new Set([...root, ...files])].reduce((sum, f) => sum + sizes.get(f), 0);
+    const kib = (bytes / 1024).toFixed(1);
+    console.log(
+      "  " + name + ": " + kib + " KiB additional, " + (cold / 1024).toFixed(1) + " KiB cold",
     );
-  }
-
-  // Gate: root entry gzipped (layout first, then root page).
-  const rootEntry =
-    pickChunkForRoute(manifest, routeNodeMap, "+layout", "src/routes/+layout.svelte") ||
-    pickChunkForRoute(manifest, routeNodeMap, "+page", "src/routes/+page.svelte") ||
-    null;
-  if (!rootEntry) {
-    recordWarning("runtime:root-bundle", "could not locate root entry in Vite manifest");
-  } else {
-    const gz = totalGzipForEntry(manifest, rootEntry);
-    const kib = (gz / 1024).toFixed(1);
-    if (gz > 220 * 1024) {
-      recordViolation("runtime:root-bundle", `${kib} KiB > 220 KiB budget`);
-    } else {
-      console.log(`  root-bundle: ${kib} KiB ≤ 220 KiB ✓`);
+    if (limit !== null && bytes > limit * 1024) {
+      recordViolation(label, kib + " KiB > " + limit + " KiB budget");
     }
-  }
-
-  // Gate: personal route chunk.
-  const personalEntry = pickChunkForRoute(
-    manifest,
-    routeNodeMap,
-    "personal/+page",
-    "src/routes/personal/+page.svelte",
-  );
-  if (personalEntry) {
-    const gz = totalGzipForEntry(manifest, personalEntry);
-    const kib = (gz / 1024).toFixed(1);
-    if (gz > 15 * 1024) {
-      recordViolation("runtime:personal-bundle", `${kib} KiB > 15 KiB budget`);
-    } else {
-      console.log(`  personal-bundle: ${kib} KiB ≤ 15 KiB ✓`);
-    }
-  } else {
-    recordWarning("runtime:personal-bundle", "personal route not found in manifest");
-  }
-
-  // Gate: explorer route chunk.
-  const explorerEntry = pickChunkForRoute(
-    manifest,
-    routeNodeMap,
-    "explorer/+page",
-    "src/routes/explorer/+page.svelte",
-  );
-  if (explorerEntry) {
-    const gz = totalGzipForEntry(manifest, explorerEntry);
-    const kib = (gz / 1024).toFixed(1);
-    if (gz > 15 * 1024) {
-      recordViolation("runtime:explorer-bundle", `${kib} KiB > 15 KiB budget`);
-    } else {
-      console.log(`  explorer-bundle: ${kib} KiB ≤ 15 KiB ✓`);
-    }
-  } else {
-    recordWarning("runtime:explorer-bundle", "explorer route not found in manifest");
   }
 }
 
@@ -374,9 +293,7 @@ if (RUNTIME) {
   console.log("  (--runtime: also reading Vite manifest for bundle gates)");
   checkRuntimeGates();
 } else {
-  console.log(
-    "  (static-only; pass --runtime to also check root/personal/explorer gzip budgets)",
-  );
+  console.log("  (static-only; pass --runtime to also check root/personal/explorer gzip budgets)");
 }
 
 if (WARN.length > 0) {

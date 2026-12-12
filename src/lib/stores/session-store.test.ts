@@ -98,7 +98,131 @@ describe("SessionStore reducer", () => {
     warnSpy.mockRestore();
   });
 
+  describe("stream cursors and projection isolation", () => {
+    beforeEach(() => {
+      store.run = makeRun("live");
+      store.phase = "running";
+    });
+
+    it("keeps timeline identity and consumes each numbered token once", () => {
+      const history = store.timeline;
+      const delta = { type: "message_delta", text: "A", run_id: "live", _seq: 11 } as const;
+      const next = { ...delta, text: "B", _seq: 12 };
+      store.applyEventBatch([
+        delta,
+        delta,
+        next,
+        { type: "message_delta", text: "C", run_id: "live" },
+      ]);
+      expect(store.streamingText).toBe("ABC");
+      expect(store.getLastProcessedSeq()).toBe(12);
+      expect(store.timeline).toBe(history);
+    });
+
+    it("keeps one cursor across chunks and ignores a repeated history boundary", async () => {
+      const delta = { type: "message_delta", text: "X", run_id: "live", _seq: 200 } as const;
+      const events = Array.from({ length: 501 }, (_, i) => ({ ...delta, _seq: i + 1 }));
+      events.splice(200, 0, delta);
+      await store.applyEventBatchAsync(events);
+      expect(store.streamingText).toBe("X".repeat(501));
+      expect(store.getLastProcessedSeq()).toBe(501);
+    });
+
+    it("does not materialize a new turn after an earlier idle in the same frame", () => {
+      store.applyEventBatch([
+        { type: "run_state", run_id: "live", state: "idle" },
+        { type: "run_state", run_id: "live", state: "running" },
+        { type: "message_delta", run_id: "live", text: "next turn" },
+      ]);
+      expect(store.phase).toBe("running");
+      expect(store.streamingText).toBe("next turn");
+      expect(store.timeline).toHaveLength(0);
+    });
+
+    it("keeps foreground session metadata and pending input untouched during split replay", () => {
+      store.sessionCwd = "/foreground";
+      store.streamingText = "keep";
+      const pending = store.pendingElicitations;
+      pending.set("ask", {} as never);
+      const run = makeRun("side");
+      const result = store.buildSnapshotFromEvents(run, [
+        {
+          type: "session_init",
+          run_id: "side",
+          cwd: "/background",
+          model: "other",
+          tools: [],
+          session_id: "s",
+        } as BusEvent,
+        { type: "user_message", run_id: "side", text: "background" },
+        { type: "run_state", run_id: "side", state: "idle" },
+      ]);
+      expect(result.timeline).toHaveLength(1);
+      expect(store.sessionCwd).toBe("/foreground");
+      expect(store.pendingElicitations.has("ask")).toBe(true);
+      expect(store.streamingText).toBe("keep");
+      expect(store.run?.id).toBe("live");
+    });
+  });
+
   // ── Simple chat replay ──
+
+  describe("structured pipe turns", () => {
+    it("drains live events after replay without duplicating the shared cursor", async () => {
+      const id = "pipe-live";
+      const run = makeRun(id, { agent: "codex", execution_path: "pipe_exec" });
+      vi.mocked(api.getRun).mockResolvedValueOnce(run);
+      const row = { type: "user_message", run_id: id, text: "hello", _seq: 1 } as BusEvent;
+      vi.mocked(api.getBusEvents).mockImplementationOnce(async () => {
+        store.applyEvent(row);
+        store.applyEvent({
+          type: "message_complete",
+          run_id: id,
+          message_id: "msg",
+          text: "response",
+          _seq: 2,
+        } as BusEvent);
+        return [row];
+      });
+      await store.loadRun(id);
+      expect(store.useStreamSession).toBe(false);
+      expect(store.useChatTimeline).toBe(true);
+      expect(store.timeline.map((e) => e.kind)).toEqual(["user", "assistant"]);
+      expect(store.getLastProcessedSeq()).toBe(2);
+    });
+
+    it("never stops the newly selected session when an old interrupt fails", async () => {
+      store.run = makeRun("old-actor");
+      store.phase = "running";
+      vi.mocked(api.sendSessionControl).mockRejectedValueOnce(new Error("already closed"));
+      const pending = store.interrupt();
+      store.run = makeRun("new-actor");
+      await pending;
+      expect(api.stopSession).not.toHaveBeenCalledWith("new-actor");
+      expect(store.phase).toBe("running");
+    });
+
+    it("sends another turn on the same completed pipe run and interrupts its process", async () => {
+      const id = "pipe-resume";
+      store.run = makeRun(id, { agent: "codex", execution_path: "pipe_exec", status: "completed" });
+      store.agent = "codex";
+      store.phase = "completed";
+      store.model = "selected";
+      expect(store.canSend).toBe(true);
+      await store.sendMessage("continue", [], "next-turn");
+      expect(api.sendChatMessage).toHaveBeenCalledWith(
+        id,
+        "continue",
+        undefined,
+        "selected",
+        "next-turn",
+      );
+      expect(store.phase).toBe("running");
+      await store.interrupt();
+      expect(api.stopRun).toHaveBeenCalledWith(id);
+      expect(store.phase).toBe("stopped");
+    });
+  });
 
   describe("simple chat replay", () => {
     beforeEach(() => {

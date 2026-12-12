@@ -9,7 +9,7 @@
  */
 import type { TimeoutApi } from "$lib/transport";
 import { dbg } from "$lib/utils/debug";
-import { SendCoordinatorError, toSendFailure } from "./failure";
+import { toSendFailure } from "./failure";
 import { createInFlightRecord } from "./identity";
 import {
   clearSubmitTimeoutTimer,
@@ -147,8 +147,8 @@ export function expireQueueEntry(ctx: SubmitPipelineContext, clientMessageId: st
 /**
  * Await a record's transport promise and resolve it on accept. On
  * rejection, classify the error via {@link toSendFailure} and surface a
- * `failed` transition. Re-throws if the record was settled by another
- * path while the transport was in flight (cancellation, stale generation).
+ * `failed` transition. Late responses are ignored once another path settles
+ * the public promise (acknowledgment, cancellation, stale generation).
  */
 export async function invokeTransport(
   ctx: SubmitPipelineContext,
@@ -160,13 +160,9 @@ export async function invokeTransport(
   } catch (rawError) {
     clearSubmitTimeoutTimer(ctx.timers, record);
     if (record.settled) {
-      throw new SendCoordinatorError(
-        record.failure ?? {
-          code: "stale_identity",
-          message: "Submit was cancelled",
-          retryable: false,
-        },
-      );
+      // The public promise was already settled by acknowledgement/cancellation.
+      // This detached transport task must not create an unhandled rejection.
+      return;
     }
     const failure = toSendFailure(rawError);
     transitionToFailed(ctx.context, record, failure, "transport rejected");

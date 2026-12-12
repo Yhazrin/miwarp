@@ -45,11 +45,13 @@ pub struct DirListing {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatDelta {
+    pub run_id: String,
     pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatDone {
+    pub run_id: String,
     pub ok: bool,
     pub code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]

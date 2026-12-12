@@ -10,6 +10,9 @@
  */
 import { dbg, dbgWarn } from "$lib/utils/debug";
 import * as api from "$lib/api";
+import { compareCliVersions, normalizeCliVersion } from "$lib/utils/cli-version";
+import { t } from "$lib/i18n/index.svelte";
+import { loadCliInfo } from "./cli-info.svelte";
 
 export type CliUpdateStrategy =
   | "npm_global" // backend runs `npm install -g <pkg>` — Claude Code / Codex / MiMo
@@ -20,6 +23,7 @@ export type CliUpdateStrategy =
 
 export type CliUpdateStatus =
   | "unknown"
+  | "not_installed"
   | "checking"
   | "installed"
   | "up_to_date"
@@ -37,6 +41,8 @@ export interface CliToolEntry {
   latestVersion: string | null;
   status: CliUpdateStatus;
   error: string | null;
+  found?: boolean;
+  checkedAt?: number;
   docsUrl: string;
   updateCommand?: string; // shown in UI when no auto-update path is available
   /** How the tool is currently installed (e.g. "brew_cask", "dmg", "npm",
@@ -88,230 +94,212 @@ function createDefaultEntries(): CliToolEntry[] {
 
 export class CliUpdateRegistry {
   private _entries = $state<CliToolEntry[]>(createDefaultEntries());
-  private _checkInFlight: Map<string, Promise<void>> = new Map();
-  private _checkAllInFlight: Promise<void> | null = null;
+  private checks = new Map<string, Promise<void>>();
+  private installs = new Map<string, Promise<api.UpdateCliResult>>();
+  private cacheLoaded = false;
+  private updating = $state(false);
+  private generation = 0;
 
   get entries(): CliToolEntry[] {
     return this._entries;
   }
-
+  get isChecking(): boolean {
+    return this._entries.some((e) => e.status === "checking");
+  }
+  get isInstalling(): boolean {
+    return this.updating;
+  }
   getEntry(id: string): CliToolEntry | undefined {
     return this._entries.find((e) => e.id === id);
   }
 
-  /** Load cached state from localStorage. */
   loadCache(): void {
+    if (this.cacheLoaded) return;
+    this.cacheLoaded = true;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const cached = JSON.parse(raw) as Partial<CliToolEntry>[];
+      const cached: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
       if (!Array.isArray(cached)) return;
-      const defaults = createDefaultEntries();
-      this._entries = defaults.map((d) => {
-        const c = cached.find((e) => e.id === d.id);
-        return c ? { ...d, ...c } : d;
+      this._entries = this._entries.map((entry) => {
+        const saved = cached.find((c) => c && c.id === entry.id);
+        if (!saved) return entry;
+        // Cached versions are hints, never evidence that a check/update is still running.
+        const installedVersion = normalizeCliVersion(saved.installedVersion);
+        return { ...entry, installedVersion, status: installedVersion ? "installed" : "unknown" };
       });
     } catch {
-      // ignore
+      /* optional cache */
     }
   }
 
-  /** Persist current state to localStorage. */
-  private _saveCache(): void {
+  private save(): void {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this._entries));
     } catch {
-      // ignore
+      /* optional cache */
     }
   }
 
-  /** Check a single CLI tool's version. Single-flight per tool. */
-  async checkTool(toolId: string): Promise<void> {
-    if (this._checkInFlight.has(toolId)) return this._checkInFlight.get(toolId);
-
-    const promise = this._doCheckTool(toolId);
-    this._checkInFlight.set(toolId, promise);
+  async checkTool(id: string): Promise<void> {
+    const install = this.installs.get(id);
+    if (install) {
+      await install.catch(() => undefined);
+      return;
+    }
+    const existing = this.checks.get(id);
+    if (existing) return existing;
+    const promise = this.check(id, this.generation);
+    this.checks.set(id, promise);
     try {
       await promise;
     } finally {
-      this._checkInFlight.delete(toolId);
+      if (this.checks.get(id) === promise) this.checks.delete(id);
     }
   }
 
-  private async _doCheckTool(toolId: string): Promise<void> {
-    const idx = this._entries.findIndex((e) => e.id === toolId);
+  private async check(id: string, generation: number): Promise<void> {
+    const idx = this._entries.findIndex((e) => e.id === id);
     if (idx < 0) return;
-
     this._entries[idx] = { ...this._entries[idx], status: "checking", error: null };
-
     try {
-      if (toolId === "claude-code") {
-        const agentInfo = await api.checkAgentCli("claude").catch(() => null);
-        const distTags = await api.getCliDistTags().catch(() => ({
-          latest: undefined as string | undefined,
-          stable: undefined as string | undefined,
-        }));
-
-        const installed = agentInfo?.found ? (agentInfo.version ?? null) : null;
-        const latest = distTags.latest ?? null;
-
-        this._entries[idx] = {
-          ...this._entries[idx],
-          installedVersion: installed,
-          latestVersion: latest,
-          status:
-            installed && latest && installed !== latest
-              ? "update_available"
-              : installed
-                ? "up_to_date"
-                : "unknown",
-        };
-      } else if (toolId === "codex") {
-        const agentInfo = await api.checkAgentCli("codex").catch(() => null);
-        const installed = agentInfo?.found ? (agentInfo.version ?? null) : null;
-
-        this._entries[idx] = {
-          ...this._entries[idx],
-          installedVersion: installed,
-          latestVersion: null,
-          status: installed ? "installed" : "unknown",
-        };
-      } else if (toolId === "mimo") {
-        const runtime = await api.detectMimoRuntime().catch(() => null);
-        const installed = runtime?.available ? (runtime.version ?? null) : null;
-
-        this._entries[idx] = {
-          ...this._entries[idx],
-          installedVersion: installed,
-          latestVersion: null,
-          status: installed ? "installed" : "unknown",
-        };
-      } else if (toolId === "ccswitch") {
-        // CC-Switch isn't a session agent and may have been installed via
-        // a downloaded DMG (not on PATH). Use the multi-source detector
-        // which knows about Spotlight / brew cask / etc.
-        const detected = await api.detectCliTool("ccswitch").catch(() => null);
-        const installed = detected?.found ? (detected.version ?? null) : null;
-
-        this._entries[idx] = {
-          ...this._entries[idx],
-          installedVersion: installed,
-          latestVersion: null,
-          status: installed ? "installed" : "unknown",
-          installMethod: detected?.install_method,
-          installPath: detected?.install_path ?? undefined,
-        };
-      }
-    } catch (e) {
+      const info = await api.detectCliTool(id);
+      if (generation !== this.generation) return;
+      const installedVersion = normalizeCliVersion(info.version);
+      const latestVersion = normalizeCliVersion(info.latest_version);
+      const comparison = compareCliVersions(installedVersion, latestVersion);
+      const strategy =
+        info.install_method === "native"
+          ? "native_update"
+          : info.install_method === "brew_cask"
+            ? "homebrew_cask"
+            : info.install_method === "npm" || !info.found
+              ? "npm_global"
+              : id === "ccswitch"
+                ? "homebrew_cask"
+                : "official_installer";
+      this._entries[idx] = {
+        ...this._entries[idx],
+        found: info.found,
+        installedVersion,
+        latestVersion,
+        installMethod: info.install_method,
+        installPath: info.install_path ?? undefined,
+        strategy,
+        checkedAt: Date.now(),
+        error: info.check_error || null,
+        status: !info.found
+          ? "not_installed"
+          : !installedVersion
+            ? "error"
+            : comparison === null
+              ? "installed"
+              : comparison < 0
+                ? "update_available"
+                : "up_to_date",
+      };
+      if (info.found && !installedVersion && !info.check_error)
+        this._entries[idx].error = t("updateCenter_versionUnreadable");
+    } catch (error) {
+      if (generation !== this.generation) return;
       this._entries[idx] = {
         ...this._entries[idx],
         status: "error",
-        error: String(e),
+        error: String(error),
+        checkedAt: Date.now(),
       };
-      dbgWarn("cli-update-registry", "check failed", { toolId, error: e });
+      dbgWarn("cli-update-registry", "check failed", { id, error });
     }
-
-    this._saveCache();
-    dbg("cli-update-registry", "checked", { toolId, status: this._entries[idx].status });
+    this.save();
   }
 
-  /**
-   * One-click install or update for a single tool. Delegates to the backend
-   * `run_cli_update` command, which runs the canonical installer for the tool's
-   * `strategy` (npm-global for codex/mimo/claude-code, homebrew-cask for
-   * ccswitch on macOS). On success the local entry is refreshed via `checkTool`
-   * so the UI immediately reflects the new installed version.
-   *
-   * Returns the raw `UpdateCliResult` (success/stdout/stderr) so callers can
-   * surface logs to the user.
-   */
-  async installOrUpdate(toolId: string): Promise<api.UpdateCliResult> {
-    const idx = this._entries.findIndex((e) => e.id === toolId);
-    if (idx < 0) {
-      throw new Error(`Unknown tool: ${toolId}`);
-    }
+  installOrUpdate(id: string): Promise<api.UpdateCliResult> {
+    const existing = this.installs.get(id);
+    if (existing) return existing;
+    if (this.isInstalling) return Promise.reject(new Error(t("updateCenter_otherUpdateRunning")));
+    this.updating = true;
+    const generation = this.generation;
+    const promise = this.install(id, generation);
+    this.installs.set(id, promise);
+    void promise
+      .finally(() => {
+        if (this.installs.get(id) === promise) {
+          this.installs.delete(id);
+          this.updating = false;
+        }
+      })
+      .catch(() => {});
+    return promise;
+  }
 
-    if (!this._canAutoUpdate(this._entries[idx])) {
-      throw new Error(
-        `Tool '${toolId}' does not support one-click install/upgrade from this build.`,
-      );
-    }
-
-    this._entries[idx] = {
-      ...this._entries[idx],
-      status: "installing",
-      error: null,
-    };
-    this._saveCache();
-    dbg("cli-update-registry", "installOrUpdate start", { toolId });
-
+  private async install(id: string, generation: number): Promise<api.UpdateCliResult> {
+    await this.checks.get(id);
+    if (generation !== this.generation) throw new Error("CLI registry reset");
+    const idx = this._entries.findIndex((e) => e.id === id);
+    if (idx < 0) throw new Error(`Unknown tool: ${id}`);
+    if (!this.canAutoUpdate(id)) throw new Error(t("updateCenter_guidanceInstaller"));
+    const previousVersion = this._entries[idx].installedVersion;
+    this._entries[idx] = { ...this._entries[idx], status: "installing", error: null };
     try {
-      const result = await api.runCliUpdate(toolId);
-      this._entries[idx] = {
-        ...this._entries[idx],
-        status: result.success ? "install_done" : "install_failed",
-        error: result.success ? null : result.stderr || result.stdout || "install failed",
-      };
-      this._saveCache();
-
-      // Only refresh on success — on failure the on-disk state didn't change,
-      // and the post-refresh would clobber the `install_failed` indicator the
-      // user needs to see. Best-effort; errors are swallowed.
+      let result = await api.runCliUpdate(id);
+      if (generation !== this.generation) return result;
       if (result.success) {
-        void this.checkTool(toolId).catch(() => {
-          /* best-effort refresh */
-        });
+        // Await a fresh probe; a stale pre-update check cannot overwrite this result.
+        await this.check(id, generation);
+        if (generation !== this.generation) return result;
+        const current = this._entries[idx];
+        if (
+          !current.found ||
+          !current.installedVersion ||
+          current.status === "error" ||
+          (current.status === "update_available" && current.installedVersion === previousVersion)
+        ) {
+          result = { ...result, success: false, stderr: t("updateCenter_updateNotVerified") };
+        }
       }
-
-      dbg("cli-update-registry", "installOrUpdate done", {
-        toolId,
-        success: result.success,
-      });
+      if (result.success && (id === "codex" || id === "claude-code")) {
+        void loadCliInfo(true, id === "codex" ? "codex" : "claude");
+      }
+      if (!result.success)
+        this._entries[idx] = {
+          ...this._entries[idx],
+          status: "install_failed",
+          error: result.stderr || result.stdout || t("updateCenter_installFailed"),
+        };
+      this.save();
+      dbg("cli-update-registry", "updated", { id, success: result.success });
       return result;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      this._entries[idx] = {
-        ...this._entries[idx],
-        status: "install_failed",
-        error: msg,
-      };
-      this._saveCache();
-      dbgWarn("cli-update-registry", "installOrUpdate failed", { toolId, error: msg });
-      throw e;
+    } catch (error) {
+      if (generation === this.generation) {
+        this._entries[idx] = {
+          ...this._entries[idx],
+          status: "install_failed",
+          error: String(error),
+        };
+        this.save();
+      }
+      throw error;
     }
   }
 
-  /** Whether the tool has an automatic install/update path in this build. */
-  private _canAutoUpdate(tool: CliToolEntry): boolean {
-    return tool.strategy === "npm_global" || tool.strategy === "homebrew_cask";
+  canAutoUpdate(id: string): boolean {
+    const entry = this.getEntry(id);
+    return !!entry && ["npm_global", "homebrew_cask", "native_update"].includes(entry.strategy);
   }
 
-  /** Public accessor — UI uses this to decide whether to render the action button. */
-  canAutoUpdate(toolId: string): boolean {
-    const entry = this.getEntry(toolId);
-    return entry ? this._canAutoUpdate(entry) : false;
+  async checkAll(onlyStale = false): Promise<void> {
+    await Promise.allSettled(
+      this._entries
+        .filter((e) => !onlyStale || !e.checkedAt || Date.now() - e.checkedAt >= 15 * 60_000)
+        .map((e) => this.checkTool(e.id)),
+    );
   }
 
-  /** Check all tools. Single-flight. */
-  async checkAll(): Promise<void> {
-    if (this._checkAllInFlight) return this._checkAllInFlight;
-
-    this._checkAllInFlight = (async () => {
-      await Promise.allSettled(this._entries.map((e) => this.checkTool(e.id)));
-    })();
-
-    try {
-      await this._checkAllInFlight;
-    } finally {
-      this._checkAllInFlight = null;
-    }
-  }
-
-  /** Reset entries and in-flight state (tests / session teardown). */
   reset(): void {
+    this.generation++;
     this._entries = createDefaultEntries();
-    this._checkInFlight.clear();
-    this._checkAllInFlight = null;
+    this.checks.clear();
+    this.installs.clear();
+    this.cacheLoaded = false;
+    this.updating = false;
   }
 }
 

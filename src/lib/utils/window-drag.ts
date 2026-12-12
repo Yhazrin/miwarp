@@ -1,4 +1,5 @@
 // Dynamic import — desktop-only feature, breaks in browser (WS) mode
+import { getTransport } from "$lib/transport";
 
 const INTERACTIVE_SELECTOR = [
   "button",
@@ -7,21 +8,32 @@ const INTERACTIVE_SELECTOR = [
   "textarea",
   "select",
   "[role='button']",
+  "[role='tab']",
+  "[role='slider']",
+  "[role='switch']",
+  "[role='menuitem']",
+  "[role='combobox']",
+  "[role='separator']",
+  "[tabindex]:not([tabindex='-1'])",
   "[data-no-drag]",
-  "[contenteditable='true']",
+  "[contenteditable]:not([contenteditable='false'])",
   ".no-drag",
 ].join(",");
 
 export async function startWindowDragFromEvent(event: PointerEvent | MouseEvent) {
-  if (event.button !== 0) return;
+  if (event.defaultPrevented || event.button !== 0 || !getTransport().isDesktop()) return;
+  if ("isPrimary" in event && !event.isPrimary) return;
 
-  const target = event.target as HTMLElement | null;
-  if (!target) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
 
   // Don't drag if clicking on interactive elements
   if (target.closest(INTERACTIVE_SELECTOR)) {
     return;
   }
+
+  // The global titlebar capture handler and local drag spacers can see the same
+  // event; defaultPrevented above ensures only one native drag is requested.
 
   event.preventDefault();
 

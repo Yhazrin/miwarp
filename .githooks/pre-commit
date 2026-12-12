@@ -49,17 +49,14 @@ fi
 STAGED_FRONTEND=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(ts|svelte|json)$' || true)
 if [ -n "$STAGED_FRONTEND" ]; then
   echo "▶ Checking Prettier formatting on staged files..."
-  PRETTIER_TMP=$(mktemp)
-  echo "$STAGED_FRONTEND" > "$PRETTIER_TMP"
-  if ! npx prettier --check --file-list "$PRETTIER_TMP" --log-level warn 2>/dev/null; then
-    rm -f "$PRETTIER_TMP"
+  if ! git diff --cached --name-only -z --diff-filter=ACM -- '*.ts' '*.svelte' '*.json' | \
+       xargs -0 npx prettier --check --log-level warn; then
     echo ""
     echo "⚠  Prettier formatting check failed on staged files."
     echo "   Run: npx prettier --write <failed-files>"
     echo ""
     exit 1
   fi
-  rm -f "$PRETTIER_TMP"
 fi
 
 # ── 3. ESLint ──
@@ -77,7 +74,7 @@ fi
 # ── 4. Svelte type check ──
 if git diff --cached --name-only | grep -qE '\.(ts|svelte)$'; then
   echo "▶ Running svelte-check..."
-  if ! npx svelte-check --threshold error 2>&1 | grep -qi "0 errors"; then
+  if ! npx svelte-check --tsconfig ./tsconfig.json --threshold error; then
     echo ""
     echo "⚠  svelte-check found type errors."
     echo "   Run: npm run check"

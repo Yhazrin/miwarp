@@ -7,7 +7,7 @@
  * - Pipe events go through handler callbacks (DOM-bound)
  */
 import { dbg, dbgWarn } from "$lib/utils/debug";
-import type { BusEvent, HookEvent } from "$lib/types";
+import type { BusEvent, ChatDelta, ChatDone, HookEvent } from "$lib/types";
 import type { SessionStore } from "./session-store.svelte";
 import { markAttention, clearAttention } from "./attention-store.svelte";
 import { getTransport } from "$lib/transport";
@@ -21,8 +21,8 @@ import {
 // ── Handler interfaces (page-level DOM callbacks) ──
 
 export interface PipeHandler {
-  onDelta(delta: { text: string }): void;
-  onDone(done: { ok: boolean; code: number; error?: string }): void;
+  onDelta(delta: ChatDelta): void;
+  onDone(done: ChatDone): void;
 }
 
 export interface RunEventHandler {
@@ -113,13 +113,13 @@ export class EventMiddleware {
     });
 
     // 2. Chat delta (pipe mode)
-    await reg<{ text: string }>("chat-delta", (payload) => {
+    await reg<ChatDelta>("chat-delta", (payload) => {
       dbg("middleware", "chat-delta", { len: payload.text.length });
       this._pipeHandler?.onDelta(payload);
     });
 
     // 5. Chat done (pipe mode)
-    await reg<{ ok: boolean; code: number; error?: string }>("chat-done", (payload) => {
+    await reg<ChatDone>("chat-done", (payload) => {
       dbg("middleware", "chat-done", payload);
       this._pipeHandler?.onDone(payload);
     });
@@ -288,7 +288,7 @@ export class EventMiddleware {
 
     const inspection = this._protocolQuarantine.inspect({
       runId: ev.run_id,
-      subscribedRunId: store.run?.id ?? ev.run_id,
+      subscribedRunId: store.isLoading ? ev.run_id : (store.run?.id ?? ev.run_id),
       payload: ev,
       lastSeq: store.getLastProcessedSeq(),
     });

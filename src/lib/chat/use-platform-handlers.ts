@@ -31,11 +31,34 @@ export function createPlatformHandlers(ctx: PlatformHandlerContext) {
   let _modelChangeInFlight = false;
   let _effortChangeInFlight = false;
 
+  async function saveAgentSelection(model: string, effort?: string): Promise<void> {
+    const agent = store.agent;
+    const runId = store.run?.id;
+    try {
+      await api.updateAgentSettings(agent, { model, effort });
+      if (store.agent !== agent || store.run?.id !== runId) return;
+      store.model = model;
+      if (runId && store.run && store.run.model !== model) {
+        await api.updateRunModel(runId, model);
+        if (store.run?.id === runId) store.run = { ...store.run, model };
+      }
+    } catch (error) {
+      if (store.agent === agent && store.run?.id === runId) store.error = String(error);
+    }
+  }
+
   async function handleModelChange(newModel: string): Promise<void> {
     if (_modelChangeInFlight) return;
     _modelChangeInFlight = true;
     try {
       dbg("chat", "model change", { from: store.model, to: newModel });
+      if (store.agent !== "claude") {
+        if (!_effortChangeInFlight && newModel !== store.model)
+          await saveAgentSelection(newModel, store.agent === "codex" ? "" : undefined);
+        return;
+      }
+      const runId = store.run?.id;
+      const stillCurrent = () => store.agent === "claude" && store.run?.id === runId;
       const prev = store.model;
       store.model = newModel;
 
@@ -47,14 +70,14 @@ export function createPlatformHandlers(ctx: PlatformHandlerContext) {
           if (sent) dbg("chat", "model hot-switched via /model command");
         }
 
-        if (store.run) {
-          api.updateRunModel(store.run.id, newModel).catch((e) => {
+        if (runId) {
+          api.updateRunModel(runId, newModel).catch((e) => {
             dbgWarn("chat", "failed to persist run model", e);
           });
         }
 
         if (!isThirdParty) {
-          setLastKnownGoodModel(newModel);
+          if (stillCurrent()) setLastKnownGoodModel(newModel);
           try {
             await api.updateUserSettings({ default_model: newModel });
           } catch (e) {
@@ -62,7 +85,7 @@ export function createPlatformHandlers(ctx: PlatformHandlerContext) {
           }
         }
       } catch (e) {
-        store.model = prev;
+        if (stillCurrent()) store.model = prev;
         dbgWarn("chat", "model hot update failed, rolled back", e);
       }
     } finally {
@@ -75,6 +98,10 @@ export function createPlatformHandlers(ctx: PlatformHandlerContext) {
     _effortChangeInFlight = true;
     try {
       dbg("chat", "effort change", { from: getCurrentEffort(), to: newEffort });
+      if (store.agent !== "claude") {
+        if (!_modelChangeInFlight) await saveAgentSelection(store.model, newEffort);
+        return;
+      }
       const prev = getCurrentEffort();
       setCurrentEffort(newEffort);
 
@@ -127,6 +154,10 @@ export function createPlatformHandlers(ctx: PlatformHandlerContext) {
     dbg("chat", "checkAllLocalProxies", statuses);
 
     if (
+      store.agent === "claude" &&
+      !store.run &&
+      !store.isLoading &&
+      (!store.platformId || store.platformId === "anthropic") &&
       statuses.ccswitch?.running &&
       settings?.auth_mode === "cli" &&
       (!settings.active_platform_id || settings.active_platform_id === "anthropic")
@@ -137,6 +168,7 @@ export function createPlatformHandlers(ctx: PlatformHandlerContext) {
   }
 
   async function handlePlatformChange(platformId: string): Promise<void> {
+    if (store.agent !== "claude") return;
     dbg("chat", "platform change", { from: store.platformId, to: platformId });
     store.platformId = platformId;
 

@@ -1,5 +1,6 @@
 // Submodules
 pub mod cli_check;
+mod cli_inventory;
 pub mod cli_update;
 pub mod dist_tags;
 pub mod network;

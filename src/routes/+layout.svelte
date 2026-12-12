@@ -35,9 +35,7 @@
   }
 
   import { onMount, setContext } from "svelte";
-  import { page } from "$app/stores";
-  import { get } from "svelte/store";
-  import { goto, replaceState } from "$app/navigation";
+  import { goto } from "$app/navigation";
   import { afterNavigate } from "$app/navigation";
   import { dbg } from "$lib/utils/debug";
 
@@ -63,8 +61,6 @@
   import { getChatTimelineResetHandle } from "$lib/chat/chat-timeline-reset-registry";
   import { createBootstrapDemandController } from "$lib/layout/layout-bootstrap-demand";
   import { useKeybindingShortcuts } from "$lib/layout/use-keybinding-shortcuts.svelte";
-  import { initSplitWorkspaceLifecycle } from "$lib/split/split-workspace-lifecycle";
-  import { getActiveSessionIdentity } from "$lib/utils/active-session";
   import { TeamStore } from "$lib/stores/team-store.svelte";
   import { KeybindingStore } from "$lib/stores/keybindings.svelte";
   import { appUpdateCoordinator } from "$lib/stores/app-update-coordinator.svelte";
@@ -183,18 +179,6 @@
         if (typeof window === "undefined") return;
         window.dispatchEvent(new CustomEvent("miwarp:layout-app-version", { detail: v }));
       },
-    });
-
-    // 7. Split-workspace lifecycle (chat → /chat?split=1). Registered
-    //    here so the URL-sync machinery is alive on cold start before
-    //    the chat route mounts. Identity (runId / cwd) is read lazily
-    //    through `getActiveSessionIdentity` so we don't pull SessionStore
-    //    into the root's eager import graph.
-    initSplitWorkspaceLifecycle({
-      getPageUrl: () => get(page).url,
-      replaceState,
-      getCwd: () => getActiveSessionIdentity().cwd,
-      getCurrentRunId: () => getActiveSessionIdentity().runId,
     });
 
     // 9. Keybindings shortcuts (global app chrome callbacks)

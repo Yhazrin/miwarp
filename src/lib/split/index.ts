@@ -28,7 +28,7 @@ export type {
 } from "./split-workspace-store.svelte";
 
 export { splitPaneSessionAdapter } from "./split-pane-session-adapter";
-export type { XtermLike, PaneSnapshotWithRaw } from "./split-pane-session-adapter";
+export type { XtermLike } from "./split-pane-session-adapter";
 
 export {
   SPLIT_DRAG_MIME,

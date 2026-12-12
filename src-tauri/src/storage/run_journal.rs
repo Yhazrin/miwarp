@@ -10,7 +10,9 @@ use super::durable_io::{
     append_json_line, remove_file_durable, repair_jsonl_tail, write_json_atomic,
 };
 use crate::models::{now_iso, BusEvent, RunMeta, RunStatus};
-use crate::run_core::projector::{finish_projection, plan_projection, ProjectOutcome};
+use crate::run_core::projector::{
+    finish_projection, needs_projection, plan_projection, ProjectOutcome,
+};
 use crate::run_core::{
     apply_event, init_snapshot, is_terminal_client_message, lookup_client_message_state,
     make_event, snapshot_has_accepted_message, stage_for_run_status, ApplyOutcome,
@@ -352,27 +354,30 @@ pub fn get_existing(run_id: &str) -> Result<Option<RunJournalSnapshot>, String> 
 }
 
 pub fn get_or_init(run_id: &str) -> Result<RunJournalSnapshot, String> {
-    with_lock(run_id, |run_dir| {
-        if let Some(snapshot) = load_existing_journal(run_dir, run_id)? {
-            return Ok(snapshot);
-        }
-        let meta = super::runs::get_run(run_id)
-            .ok_or_else(|| format!("Run {run_id} not found for journal lazy init"))?;
-        let now = now_iso();
-        let stage = stage_for_run_status(meta.status.clone());
-        let mut snapshot = init_snapshot(run_id, &meta.prompt, stage, now.clone());
-        let kind = RunJournalEventKind::Initialized {
-            objective: meta.prompt.clone(),
-            stage,
-        };
-        commit_mutation(run_dir, &mut snapshot, kind, now)?;
-        Ok(snapshot)
-    })
+    with_lock(run_id, |run_dir| load_or_init_locked(run_dir, run_id))
+}
+
+// Call only after with_lock has recovered an interrupted commit.
+fn load_or_init_locked(run_dir: &Path, run_id: &str) -> Result<RunJournalSnapshot, String> {
+    if let Some(snapshot) = load_existing_journal(run_dir, run_id)? {
+        return Ok(snapshot);
+    }
+    let meta = super::runs::get_run(run_id)
+        .ok_or_else(|| format!("Run {run_id} not found for journal lazy init"))?;
+    let now = now_iso();
+    let stage = stage_for_run_status(meta.status.clone());
+    let mut snapshot = init_snapshot(run_id, &meta.prompt, stage, now.clone());
+    let kind = RunJournalEventKind::Initialized {
+        objective: meta.prompt.clone(),
+        stage,
+    };
+    commit_mutation(run_dir, &mut snapshot, kind, now)?;
+    Ok(snapshot)
 }
 
 pub fn list_events(run_id: &str, since_seq: u64) -> Result<Vec<RunJournalEvent>, String> {
-    let _ = get_or_init(run_id)?;
     with_lock(run_id, |run_dir| {
+        load_or_init_locked(run_dir, run_id)?;
         let path = events_file(run_dir);
         repair_partial_tail(&path)?;
         Ok(list_events_raw(&path, since_seq))
@@ -383,10 +388,8 @@ pub fn is_message_accepted(run_id: &str, client_message_id: &str) -> Result<bool
     validate_client_message_id(client_message_id)?;
     // Legacy runs lazily acquire a journal before deduplication. A read or
     // recovery failure is returned to the caller so dispatch can fail closed.
-    let _ = get_or_init(run_id)?;
     with_lock(run_id, |run_dir| {
-        let snapshot = get_raw_in(run_dir)
-            .ok_or_else(|| format!("run journal snapshot unavailable for {run_id}"))?;
+        let snapshot = load_or_init_locked(run_dir, run_id)?;
         message_acceptance_status(run_dir, &snapshot, client_message_id)
     })
 }
@@ -410,12 +413,10 @@ pub fn get_state(
     // lazily upgrade pending runs. We mirror that contract here so
     // `commands::chat::send_chat_message` can call get_state before
     // any record_* mutation without an extra round-trip.
-    let _ = get_or_init(run_id)?;
     let result = with_lock(
         run_id,
         |run_dir| -> Result<Option<ClientMessageState>, String> {
-            let snapshot = get_raw_in(run_dir)
-                .ok_or_else(|| format!("run journal snapshot unavailable for {run_id}"))?;
+            let snapshot = load_or_init_locked(run_dir, run_id)?;
             if let Some(state) = lookup_state(run_dir, &snapshot, client_message_id) {
                 return Ok(Some(state));
             }
@@ -668,35 +669,33 @@ pub fn snapshot_is_terminal(snapshot: &RunJournalSnapshot, client_message_id: &s
 }
 
 pub fn project_bus_event(run_id: &str, bus_seq: u64, event: &BusEvent) -> Result<(), String> {
-    let result = get_or_init(run_id).and_then(|_| {
-        with_lock(run_id, |run_dir| {
-            let mut snapshot = match get_raw_in(run_dir) {
-                Some(snapshot) => snapshot,
-                None => return Ok(false),
-            };
-            let now = now_iso();
-            let (outcome, kind) = plan_projection(&snapshot, bus_seq, event, &now)?;
-            if outcome != ProjectOutcome::Applied {
-                return Ok(false);
-            }
-            let Some(kind) = kind else {
-                return Ok(false);
-            };
-            let apply_result = apply_event(&mut snapshot, &kind, now.clone())?;
-            if apply_result == ApplyOutcome::NoOp {
-                return Ok(false);
-            }
-            finish_projection(&mut snapshot, bus_seq);
-            let journal_event = make_event(&mut snapshot, run_id, kind, now);
-            persist_pending(
-                run_dir,
-                &PendingRunJournalMutation {
-                    snapshot: snapshot.clone(),
-                    event: journal_event,
-                },
-            )?;
-            Ok(true)
-        })
+    if !needs_projection(event) {
+        return Ok(());
+    }
+    let result = with_lock(run_id, |run_dir| {
+        let mut snapshot = load_or_init_locked(run_dir, run_id)?;
+        let now = now_iso();
+        let (outcome, kind) = plan_projection(&snapshot, bus_seq, event, &now)?;
+        if outcome != ProjectOutcome::Applied {
+            return Ok(false);
+        }
+        let Some(kind) = kind else {
+            return Ok(false);
+        };
+        let apply_result = apply_event(&mut snapshot, &kind, now.clone())?;
+        if apply_result == ApplyOutcome::NoOp {
+            return Ok(false);
+        }
+        finish_projection(&mut snapshot, bus_seq);
+        let journal_event = make_event(&mut snapshot, run_id, kind, now);
+        persist_pending(
+            run_dir,
+            &PendingRunJournalMutation {
+                snapshot,
+                event: journal_event,
+            },
+        )?;
+        Ok(true)
     });
     let projected = match result {
         Ok(projected) => projected,
@@ -722,10 +721,8 @@ pub fn project_bus_event(run_id: &str, bus_seq: u64, event: &BusEvent) -> Result
 }
 
 pub fn create_checkpoint(run_id: &str, label: Option<String>) -> Result<RunCheckpoint, String> {
-    let _ = get_or_init(run_id)?;
     with_lock(run_id, |run_dir| {
-        let mut snapshot =
-            get_raw_in(run_dir).ok_or_else(|| format!("run journal missing for {run_id}"))?;
+        let mut snapshot = load_or_init_locked(run_dir, run_id)?;
         let now = now_iso();
         let cursor_seq = snapshot.recovery_cursor.cursor_seq.saturating_add(1);
         let checkpoint = RunCheckpoint {
@@ -745,10 +742,8 @@ pub fn create_checkpoint(run_id: &str, label: Option<String>) -> Result<RunCheck
 }
 
 pub fn mark_degraded(run_id: &str, reason: &str) -> Result<(), String> {
-    let _ = get_or_init(run_id)?;
     let result = with_lock(run_id, |run_dir| {
-        let mut snapshot =
-            get_raw_in(run_dir).ok_or_else(|| format!("run journal missing for {run_id}"))?;
+        let mut snapshot = load_or_init_locked(run_dir, run_id)?;
         let kind = RunJournalEventKind::Degraded {
             reason: reason.to_string(),
         };

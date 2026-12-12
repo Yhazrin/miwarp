@@ -16,7 +16,7 @@ const CLAUDE_FEATURES: AgentFeatures = {
 };
 
 const CODEX_FEATURES: AgentFeatures = {
-  effortSelector: false,
+  effortSelector: true,
   planModeToggle: false,
   permissionModeSwitch: false,
   slashCommandMenu: false,
@@ -31,7 +31,7 @@ const MIMO_FEATURES: AgentFeatures = {
   addDirAction: false,
 };
 
-const MINIMAL_FEATURES: AgentFeatures = { ...CODEX_FEATURES };
+const MINIMAL_FEATURES: AgentFeatures = { ...CODEX_FEATURES, effortSelector: false };
 
 const FEATURES_MAP: Record<string, AgentFeatures> = {
   claude: CLAUDE_FEATURES,

@@ -19,6 +19,7 @@
   import * as api from "$lib/api";
   import { createGitBranchPoller } from "$lib/utils/git-branch";
   import SlashMenu from "./SlashMenu.svelte";
+  import { isSamePromptDraft } from "./prompt/draft-ownership";
   import PromptToolbar from "./prompt/PromptToolbar.svelte";
   import PromptAttachments from "./prompt/PromptAttachments.svelte";
   import AtMentionMenu from "./AtMentionMenu.svelte";
@@ -211,78 +212,8 @@
   let capsuleExpanded = $state(false);
   const useCapsuleStrip = $derived(!capsuleExpanded && !pendingPermission);
 
-  // The textarea owns its height synchronously so an active caret never gets
-  // interpolated, clipped, or moved during a soft wrap. The visual shell gets
-  // a FLIP-style scaleY animation instead: the border/background morph while
-  // the editable DOM is already at its final geometry. Duration/easing must
-  // match `.chat-pane` `--chat-input-dock-offset` transition (260ms).
-  const COMPOSER_LAYOUT_MS = 260;
-  const COMPOSER_LAYOUT_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
-  let composerShellEl = $state<HTMLDivElement>();
-  let composerSurfaceEl = $state<HTMLDivElement>();
-  let shellHeightBeforeLayoutChange: number | null = null;
-  let shellSurfaceAnimation: Animation | null = null;
-
-  $effect.pre(() => {
-    const _layout = useCapsuleStrip;
-    void _layout;
-    if (composerShellEl) {
-      shellHeightBeforeLayoutChange = composerShellEl.getBoundingClientRect().height;
-    }
-  });
-
-  $effect(() => {
-    const _layout = useCapsuleStrip;
-    void _layout;
-    const surface = composerSurfaceEl;
-    const shell = composerShellEl;
-    const fromHeight = shellHeightBeforeLayoutChange;
-    shellHeightBeforeLayoutChange = null;
-    if (!surface || !shell || !fromHeight) return;
-
-    // Wait one frame so expanded/collapsed chrome (pb-11 rail, padding) has
-    // committed — measuring in the same tick as the class swap under-reads.
-    const frame = requestAnimationFrame(() => {
-      const toHeight = shell.getBoundingClientRect().height;
-      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      if (reducedMotion || toHeight <= 0 || Math.abs(fromHeight - toHeight) < 1) return;
-
-      shellSurfaceAnimation?.cancel();
-      const animation = surface.animate(
-        [
-          { transform: `scaleY(${fromHeight / toHeight})`, opacity: 0.92 },
-          { transform: "scaleY(1)", opacity: 1 },
-        ],
-        {
-          duration: COMPOSER_LAYOUT_MS,
-          easing: COMPOSER_LAYOUT_EASE,
-          fill: "both",
-        },
-      );
-      shellSurfaceAnimation = animation;
-      void animation.finished
-        .catch(() => {
-          // A newer layout change superseded this animation.
-        })
-        .then(() => {
-          if (shellSurfaceAnimation === animation) {
-            shellSurfaceAnimation = null;
-            // Clear fill:both residual so later transforms aren't sticky.
-            try {
-              animation.cancel();
-            } catch {
-              /* already finished */
-            }
-            surface.style.transform = "";
-            surface.style.opacity = "";
-          }
-        });
-    });
-    return () => {
-      cancelAnimationFrame(frame);
-      shellSurfaceAnimation?.cancel();
-    };
-  });
+  let submitPending = $state(false);
+  let draftRevision = 0;
 
   $effect(() => {
     // Re-measure after the layout mode changes. The resize writes directly to
@@ -1239,6 +1170,7 @@
   }
 
   function handleSend() {
+    if (disabled || busy || submitPending) return;
     const typed = store.inputText.trim();
 
     // Virtual slash command check — based on raw textarea, not paste blocks
@@ -1327,41 +1259,31 @@
       contentBase64: a.contentBase64!,
     }));
 
-    // v1.0.9: clear visually for instant feedback, but capture a draft
-    // snapshot so the SendCoordinator can restore it on failure. The
-    // parent MUST await onSend; if it resolves the draft is discarded,
-    // if it rejects the draft is restored.
-    const draftSnapshot: PromptInputSnapshot = {
-      text,
-      attachments: [...store.pendingAttachments],
-      pastedBlocks: [...store.pastedBlocks],
-      pathRefs: [...store.pendingPathRefs],
-    };
-
-    store.inputText = "";
-    store.pendingAttachments = [];
-    store.pastedBlocks = [];
-    store.pendingPathRefs = [];
-    resetHistory(histState);
-    if (store.textareaEl) store.textareaEl.style.height = "auto";
-    // Collapse the composer back to the capsule synchronously with the text
-    // clear so the animation plays as part of the same frame the textarea
-    // empties — relying on the inputText-watcher $effect alone races with
-    // IME composition and pendingPermission state.
-    resetCapsuleLayout();
-
+    // Keep the raw draft until acceptance. A later edit or restored session
+    // owns the input and must never be cleared by this submission.
+    const owner = store;
+    const ownerRunId = runId;
+    const revision = draftRevision;
+    const draftSnapshot = owner.getSnapshot();
+    submitPending = true;
     Promise.resolve()
       .then(() => onSend(text, attachments))
-      .then(
-        () => {
-          // accepted: keep the cleared state
-        },
-        (e) => {
-          // failed: restore the draft so the user can retry
-          dbgWarn("prompt", "send.failed.restore", { error: e });
-          store.restoreSnapshot(draftSnapshot);
-        },
-      );
+      .then(() => {
+        if (store !== owner || revision !== draftRevision || (ownerRunId && runId !== ownerRunId))
+          return;
+        const current = owner.getSnapshot();
+        if (!isSamePromptDraft(current, draftSnapshot)) return;
+        owner.clearAll();
+        resetHistory(histState);
+        resetCapsuleLayout();
+        autoResize();
+      })
+      .catch((e) => {
+        dbgWarn("prompt", "send.failed.draft-preserved", { error: e });
+      })
+      .finally(() => {
+        submitPending = false;
+      });
   }
 
   function handleBtwSend() {
@@ -1902,6 +1824,7 @@
   let canSend = $derived(
     !disabled &&
       !busy &&
+      !submitPending &&
       (!!store.inputText.trim() ||
         store.pastedBlocks.length > 0 ||
         store.pendingAttachments.some((a) => a.filePath) ||
@@ -1946,6 +1869,7 @@
   }
 
   export function setValue(text: string) {
+    draftRevision++;
     store.inputText = stripKeyboardControlChars(text);
     requestAnimationFrame(() => {
       autoResize();
@@ -1954,6 +1878,7 @@
   }
 
   export function appendText(text: string) {
+    draftRevision++;
     const clean = stripKeyboardControlChars(text);
     store.inputText = store.inputText ? store.inputText + "\n" + clean : clean;
     requestAnimationFrame(() => {
@@ -1990,6 +1915,7 @@
   }
 
   export function restoreSnapshot(snapshot: PromptInputSnapshot): void {
+    draftRevision++;
     store.restoreSnapshot(snapshot);
     resetHistory(histState);
     requestAnimationFrame(() => {
@@ -2002,6 +1928,7 @@
    *  SendCoordinator onAccepted hook to drop the draft only after the
    *  transport has accepted the submit. */
   export function clearInput(): void {
+    draftRevision++;
     store.clearAll();
     resetHistory(histState);
     requestAnimationFrame(() => {
@@ -2011,6 +1938,7 @@
   }
 
   export function clearAll(): void {
+    draftRevision++;
     store.clearAll();
     resetHistory(histState);
     scheduleAutoResize();
@@ -2099,18 +2027,11 @@
   {/if}
 
   <!-- Unified input container -->
-  <div
-    bind:this={composerShellEl}
-    class="prompt-input-shell relative isolate w-full overflow-visible"
-  >
+  <div class="prompt-input-shell relative isolate w-full overflow-visible">
     <div
-      bind:this={composerSurfaceEl}
       aria-hidden="true"
-      class="prompt-input-surface pointer-events-none absolute inset-0 z-0 origin-bottom border border-primary bg-background/72 backdrop-blur-2xl transition-[border-radius,border-color,background-color,box-shadow] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] {useCapsuleStrip
-        ? 'rounded-full'
-        : 'rounded-[1.75rem]'} {btwMode ? 'border-miwarp-status-info/80' : ''} {fastModeState ===
-        'on' && !btwMode
-        ? 'border-miwarp-status-info/40 shadow-[0_0_12px_-2px_hsl(var(--miwarp-status-info)/0.25)]'
+      class="prompt-input-surface pointer-events-none absolute inset-0 z-0 rounded-[22px] border border-border/60 bg-background/80 backdrop-blur-xl shadow-sm transition-[border-color,box-shadow] duration-200 {btwMode
+        ? 'border-miwarp-status-info/80'
         : ''} {pendingPermission ? 'motion-attention-pulse' : ''}"
     ></div>
 
@@ -2137,25 +2058,28 @@
       </div>
     {/if}
 
-    <!-- The focused textarea remains one DOM node in both layouts. Its editing
-         geometry updates immediately so wrapping never moves or clips the
-         caret; only the shell's non-layout visual properties transition. -->
-    <!-- ── Unified right action rail (both modes) ──
-         Capsule and multi-line MUST share the same horizontal text lane
-         (`COMPOSER_TEXTAREA_INSET_X`). Previously expanded mode moved the
-         permission picker to bottom-left, which freed the right overlay and
-         made soft-wrap width jump wider on the first newline. Keep settings +
-         send on the right in both modes; only height / bottom padding change. -->
-    <div
-      class="relative z-10 flex w-full {useCapsuleStrip
-        ? 'flex-row min-h-[42px] items-center py-1'
-        : 'flex-col pt-2 pb-1'}"
-    >
-      <div
-        class="no-drag pointer-events-auto absolute right-0 z-10 flex max-w-[55%] items-center gap-0.5 overflow-visible pl-1.5 pr-2.5 {useCapsuleStrip
-          ? 'top-0 h-full'
-          : 'bottom-[7px]'}"
-      >
+    <!-- Stable text width: tools occupy their own row, including on soft wrap. -->
+    <div class="relative z-10 flex w-full flex-col pt-2 pb-2">
+      <textarea
+        bind:this={store.textareaEl}
+        bind:value={store.inputText}
+        onkeydown={handleKeydown}
+        onbeforeinput={handleBeforeInput}
+        oninput={handleInput}
+        onpaste={handlePaste}
+        oncompositionstart={() => (isComposing = true)}
+        oncompositionend={() => {
+          isComposing = false;
+          scheduleAutoResize();
+        }}
+        placeholder={effectivePlaceholder}
+        rows={1}
+        {disabled}
+        aria-label={t("prompt_chatInput")}
+        class="no-drag min-w-0 w-full resize-none overflow-y-auto bg-transparent px-4 py-2 text-sm leading-6 text-foreground placeholder:text-muted-foreground/60 focus:outline-none disabled:opacity-50"
+      ></textarea>
+
+      <div class="no-drag pointer-events-auto flex min-w-0 flex-wrap items-center gap-1 px-3 pt-1">
         <PromptToolbar
           compact={useCapsuleStrip}
           {hasRun}
@@ -2193,6 +2117,7 @@
           {running}
           {onInterrupt}
           {canSend}
+          busy={busy || submitPending}
           {btwMode}
           {onBtwSend}
           {handleBtwSend}
@@ -2200,27 +2125,6 @@
           onToggleBtwMode={() => (btwMode = !btwMode)}
         />
       </div>
-
-      <textarea
-        bind:this={store.textareaEl}
-        bind:value={store.inputText}
-        onkeydown={handleKeydown}
-        onbeforeinput={handleBeforeInput}
-        oninput={handleInput}
-        onpaste={handlePaste}
-        oncompositionstart={() => (isComposing = true)}
-        oncompositionend={() => {
-          isComposing = false;
-          scheduleAutoResize();
-        }}
-        placeholder={effectivePlaceholder}
-        rows={1}
-        {disabled}
-        aria-label={t("prompt_chatInput")}
-        class="no-drag min-w-0 w-full resize-none bg-transparent pl-3 pr-[11.5rem] text-sm text-foreground placeholder:text-muted-foreground/60 focus:outline-none disabled:opacity-50 {useCapsuleStrip
-          ? 'overflow-x-auto overflow-y-hidden min-h-[24px] py-0 leading-6'
-          : 'overflow-y-auto pt-1 pb-11'}"
-      ></textarea>
     </div>
 
     {#if atMenuOpen}
@@ -2265,3 +2169,10 @@
     {/if}
   </div>
 </div>
+
+<style>
+  .prompt-input-shell:focus-within .prompt-input-surface {
+    border-color: hsl(var(--primary) / 0.45);
+    box-shadow: 0 0 0 3px hsl(var(--primary) / 0.07);
+  }
+</style>

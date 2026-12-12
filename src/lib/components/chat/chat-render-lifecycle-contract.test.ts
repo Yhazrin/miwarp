@@ -9,8 +9,6 @@ describe("chat render lifecycle contract", () => {
     expect(inputDockSource).not.toContain(
       '{#if store.sessionAlive || !store.run || store.phase === "empty"',
     );
-    expect(inputDockSource).toContain(
-      'disabled={inputBlockedByPermission || store.phase === "loading"}',
-    );
+    expect(inputDockSource).toContain("disabled={inputBlockedByPermission || store.isLoading}");
   });
 });

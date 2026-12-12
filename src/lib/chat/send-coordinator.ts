@@ -400,6 +400,7 @@ export class SendCoordinator {
     this.maps.queued.delete(record.clientMessageId);
     clearTtlTimer(this.timers, record);
     clearSubmitTimeoutTimer(this.timers, record);
+    rejectRecord(record, record.failure!);
   }
 
   /** Cancel any pending submits for a run (when run is disposed/replaced). */

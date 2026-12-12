@@ -18,7 +18,7 @@ export interface ReduceCtx {
   error: string;
   seenMessageIds: Set<string>;
   seenToolIds: Set<string>;
-  /** Track run.status changes from non-terminal run_state events (running/idle). */
+  /** Track the last run_state for the whole frame, including terminal events. */
   runStatus: string | null;
   /** New session_id from session_init (e.g. fork generates a new CLI session). */
   sessionId: string | null;

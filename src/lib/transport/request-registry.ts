@@ -76,11 +76,11 @@ export class RequestRegistry {
 
     this.pending.set(id, {
       resolve: (v) => {
-        if (timer) this.timers.clearTimeout(timer);
+        if (timer !== null) this.timers.clearTimeout(timer);
         outerResolve(v as T);
       },
       reject: (e) => {
-        if (timer) this.timers.clearTimeout(timer);
+        if (timer !== null) this.timers.clearTimeout(timer);
         outerReject(e);
       },
       timer,
@@ -102,19 +102,23 @@ export class RequestRegistry {
     return true;
   }
 
+  reject(id: string, error: Error): boolean {
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+    this.pending.delete(id);
+    entry.reject(error);
+    return true;
+  }
+
   /**
    * Reject a pending request by id with a structured RPC error.
    */
   rejectWithError(id: string, error: RpcError): boolean {
-    const entry = this.pending.get(id);
-    if (!entry) return false;
-    this.pending.delete(id);
     const err = new Error(error.message);
     err.name = "RpcError";
     Object.defineProperty(err, "code", { value: error.code, enumerable: true });
     Object.defineProperty(err, "data", { value: error.data, enumerable: true });
-    entry.reject(err);
-    return true;
+    return this.reject(id, err);
   }
 
   /**
@@ -124,7 +128,6 @@ export class RequestRegistry {
   rejectAll(reason: string | Error, generation?: number): void {
     for (const [id, entry] of this.pending) {
       if (generation !== undefined && entry.generation !== generation) continue;
-      if (entry.timer) this.timers.clearTimeout(entry.timer);
       entry.reject(typeof reason === "string" ? new Error(reason) : reason);
       this.pending.delete(id);
     }
@@ -137,7 +140,6 @@ export class RequestRegistry {
   rejectStale(currentGeneration: number, reason: string | Error): void {
     for (const [id, entry] of this.pending) {
       if (entry.generation < currentGeneration) {
-        if (entry.timer) this.timers.clearTimeout(entry.timer);
         entry.reject(typeof reason === "string" ? new Error(reason) : reason);
         this.pending.delete(id);
       }
@@ -146,10 +148,6 @@ export class RequestRegistry {
 
   /** Clear everything (for disposal) */
   dispose(reason: Error = new Error("Transport disposed")): void {
-    for (const [, entry] of this.pending) {
-      if (entry.timer) this.timers.clearTimeout(entry.timer);
-      entry.reject(reason);
-    }
-    this.pending.clear();
+    this.rejectAll(reason);
   }
 }

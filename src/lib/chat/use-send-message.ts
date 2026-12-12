@@ -43,19 +43,6 @@ export interface SendMessageContext {
   getFolderCwdOverride?: () => string;
   /** Logical-folder id from ?sf= (sidebar "new session in folder"). */
   consumePendingSubFolderId?: () => string;
-  /**
-   * v1.0.9: source-of-truth for the prompt input component. The
-   * coordinator uses this to clear the draft only after transport
-   * acceptance, and to restore the draft on failure. Optional for
-   * callers that wire draft retention through `PromptInput` directly.
-   */
-  promptInputRef?: () =>
-    | {
-        getInputSnapshot?: () => import("$lib/types").PromptInputSnapshot | unknown;
-        restoreSnapshot?: (snap: import("$lib/types").PromptInputSnapshot) => void;
-        clearInput?: () => void;
-      }
-    | undefined;
 }
 
 export interface SendMessageHandle {
@@ -90,33 +77,11 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
     t,
     getFolderCwdOverride,
     consumePendingSubFolderId,
-    promptInputRef,
   } = ctx;
-
-  function clearDraftIfOwnedBy(runId: string) {
-    const ref = promptInputRef?.();
-    if (!ref?.clearInput) return;
-    if (store.run?.id !== runId) return;
-    ref.clearInput();
-  }
-
-  function restoreDraft(snapshot: SendDraft) {
-    const ref = promptInputRef?.();
-    if (!ref?.restoreSnapshot) return;
-    const snap: import("$lib/types").PromptInputSnapshot = {
-      text: snapshot.text,
-      attachments:
-        (snapshot.attachments as import("$lib/types").PromptInputSnapshot["attachments"]) ?? [],
-      pastedBlocks: [],
-      pathRefs: [],
-    };
-    ref.restoreSnapshot(snap);
-  }
 
   const coordinator = new SendCoordinator({
     onAccepted: (event) => {
       dbg("send", "onAccepted", { runId: event.runId, clientMessageId: event.clientMessageId });
-      clearDraftIfOwnedBy(event.runId);
     },
     onFailure: (event) => {
       dbgWarn("send", "onFailure", {
@@ -151,6 +116,7 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
     folderId?: string,
   ): Promise<void> {
     if (!text.trim()) return;
+    if (store.isLoading) throw new Error("Session is still loading");
 
     store.error = "";
     setIsChatAutoScroll(true);
@@ -184,7 +150,7 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
           showToast(t("toast_remoteHostMissing"));
           store.remoteHostName = null;
           setLastTarget(null);
-          return;
+          throw new Error(t("toast_remoteHostMissing"));
         }
         const isRemote = !!store.remoteHostName;
         let cwd = "";
@@ -207,7 +173,7 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
               initialHost: store.remoteHostName,
               hideTargetSelector: true,
             });
-            if (!result || !result.path) return;
+            if (!result || !result.path) throw new Error("Folder selection cancelled");
             cwd = result.path;
             if (result.hostName) setStoredRemoteCwd(result.hostName, cwd);
           } else if (transport.isDesktop()) {
@@ -216,13 +182,13 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
               directory: true,
               title: t("layout_selectProjectFolder"),
             });
-            if (!selected) return;
+            if (!selected) throw new Error("Folder selection cancelled");
             cwd = selected as string;
             localStorage.setItem(LS_PROJECT_CWD, cwd);
             window.dispatchEvent(new Event(EVT_CWD_CHANGED));
           } else {
             const result = await openFolderPicker({ initialHost: null });
-            if (!result || !result.path) return;
+            if (!result || !result.path) throw new Error("Folder selection cancelled");
             cwd = result.path;
             if (result.hostName) {
               store.remoteHostName = result.hostName;
@@ -241,7 +207,7 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
         }
 
         // Re-check after folder picker — user may have navigated or sent another message
-        if (!store.canSend) return;
+        if (store.run || !store.canSend) throw new Error("Session is not ready to send");
 
         const resolvedFolderId =
           folderId ?? (consumePendingSubFolderId ? consumePendingSubFolderId() : "");
@@ -259,15 +225,12 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
             creationMode,
             resolvedFolderId || undefined,
           );
-          // Run created — clear the draft (this is a new session so the
-          // banner logic would also clear on accept if coordinator.acknowledge is called).
-          clearDraftIfOwnedBy(runId);
+          // Navigation follows backend acceptance.
           goto(`/chat?run=${runId}`, { replaceState: true });
           window.dispatchEvent(new Event(EVT_RUNS_CHANGED));
           loadCliVersionInfo();
         } catch (startError) {
-          // Restore the draft so the user can retry without retyping.
-          restoreDraft(draft);
+          // Propagate the failure so the input retains its draft.
           store.error = String(startError);
           showToast(t("send_status_failed_unknown"));
           throw startError;
@@ -288,25 +251,26 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
           thinking.setProcessingSlashCmd(slashCmd);
           thinking.setSlashCmdSeenRunning(false);
         }
-        try {
-          await handleResume("resume", undefined, text, attachments);
-          // Resumes resolve on IPC accept; clear the draft.
-          clearDraftIfOwnedBy(store.run.id);
-        } catch (resumeErr) {
-          restoreDraft(draft);
-          throw resumeErr;
-        }
+        await handleResume("resume", store.run.id, text, attachments);
       } else {
         if (slashCmd) {
           thinking.setProcessingSlashCmd(slashCmd);
           thinking.setSlashCmdSeenRunning(false);
         }
+        const targetRunId = store.run.id;
         await coordinator.submit({
-          runId: store.run.id,
+          runId: targetRunId,
           sessionId: store.run.session_id ?? null,
           draft,
           cause: "continue",
           transport: async (clientMessageId) => {
+            if (store.run?.id !== targetRunId || store.isLoading) {
+              throw new SendCoordinatorError({
+                code: "stale_identity",
+                message: "Session changed before send",
+                retryable: false,
+              });
+            }
             await store.sendMessage(text, attachments, clientMessageId);
           },
         });
@@ -314,19 +278,12 @@ export function createSendMessage(ctx: SendMessageContext): SendMessageHandle {
       }
     } catch (e) {
       thinking.setProcessingSlashCmd(null);
-      // The send-coordinator already surfaced a failed event with the draft.
-      // Restore from the captured draft snapshot in case the prompt input
-      // store lost it (e.g. legacy callers).
       if (e instanceof SendCoordinatorError) {
-        restoreDraft(draft);
         if (/session_dead/i.test(e.message)) {
           showToast(t("send_status_failed_session_dead"));
         }
       }
-      // PromptInput uses this rejection to restore the exact snapshot it
-      // cleared optimistically. Swallowing the error made a failed new-session
-      // start look accepted to the editor, so its draft/caret recovery path
-      // never ran.
+      // PromptInput retains the raw draft until this promise succeeds.
       throw e;
     }
   }

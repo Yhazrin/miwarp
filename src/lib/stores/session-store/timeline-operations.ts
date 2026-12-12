@@ -15,7 +15,7 @@ import type {
 import { dbg, dbgWarn } from "$lib/utils/debug";
 import { eventTs } from "$lib/utils/event-ts";
 import { uuid } from "$lib/utils/uuid";
-import type { UsageState } from "../types";
+import type { SessionPhase, UsageState } from "../types";
 import { timelineAttachments } from "../session/timeline-projection";
 import type { ReduceCtx } from "../reducers/types";
 import {
@@ -34,12 +34,20 @@ import {
   accumulateJsonInput,
 } from "./timeline-helpers";
 
+function lastAssistantEntry(timeline: TimelineEntry[]) {
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    const entry = timeline[i];
+    if (entry.kind === "assistant") return entry;
+  }
+}
+
 /**
  * Stateful reducer helpers factored out of SessionStore. The subclass owns
  * reactive fields; this base owns only mutation algorithms and their
  * invariants for main timelines and nested subagent timelines.
  */
 export abstract class SessionStoreTimelineOperations {
+  abstract phase: SessionPhase;
   abstract timeline: TimelineEntry[];
   abstract streamingText: string;
   abstract thinkingText: string;
@@ -263,12 +271,7 @@ export abstract class SessionStoreTimelineOperations {
     const trimmed = streamText.trim();
     if (!trimmed) return;
 
-    const lastAssistant = [...getTl()]
-      .reverse()
-      .find(
-        (entry): entry is Extract<TimelineEntry, { kind: "assistant" }> =>
-          entry.kind === "assistant",
-      );
+    const lastAssistant = lastAssistantEntry(getTl());
     if (lastAssistant && lastAssistant.content.trim() === trimmed) {
       dbg("store", "orphan streamingText dropped — already materialized in timeline", {
         runId: ev.run_id,
@@ -300,15 +303,11 @@ export abstract class SessionStoreTimelineOperations {
   }
 
   _runIdleHealthCheckIfNeeded(): void {
-    if (!this._needsIdleHealthCheck || !this.run) return;
+    if (!this._needsIdleHealthCheck) return;
     this._needsIdleHealthCheck = false;
+    if (this.phase !== "idle" || !this.run) return;
 
-    const lastAssistant = [...this.timeline]
-      .reverse()
-      .find(
-        (entry): entry is Extract<TimelineEntry, { kind: "assistant" }> =>
-          entry.kind === "assistant",
-      );
+    const lastAssistant = lastAssistantEntry(this.timeline);
     if (lastAssistant && !lastAssistant.content.trim() && this.usage.outputTokens > 0) {
       dbgWarn("store", "idle health: empty assistant with output tokens", {
         runId: this.run.id,

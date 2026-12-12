@@ -17,7 +17,8 @@ import { systemTimers, type TimerApi } from "./timer-api";
 interface ChunkBuffer {
   total: number;
   declaredBytes: number | null;
-  parts: Map<number, string>;
+  parts: string[];
+  received: number;
   totalBytes: number;
   createdAt: number;
 }
@@ -54,6 +55,7 @@ export class ChunkAssembler {
   private readonly maxBytesPerMessage: number;
   private readonly messageTimeoutMs: number;
   private readonly timers: TimerApi;
+  private readonly cleanupIntervalMs: number;
   private readonly now: () => number;
 
   /** Called when a complete message is assembled */
@@ -66,9 +68,7 @@ export class ChunkAssembler {
     this.messageTimeoutMs = options.messageTimeoutMs ?? 60_000;
     this.timers = options.timers ?? systemTimers;
     this.now = options.now ?? Date.now;
-    const cleanupIntervalMs = options.cleanupIntervalMs ?? 15_000;
-
-    this.cleanupTimer = this.timers.setInterval(() => this.cleanup(), cleanupIntervalMs);
+    this.cleanupIntervalMs = options.cleanupIntervalMs ?? 15_000;
   }
 
   get activeCount(): number {
@@ -92,7 +92,7 @@ export class ChunkAssembler {
     const total = typeof msg.total === "number" ? msg.total : 0;
     const declaredBytes = typeof msg.size === "number" ? msg.size : null;
 
-    if (!msgId || total <= 0) {
+    if (!msgId || !Number.isInteger(total) || total <= 0) {
       dbgWarn("transport", "chunk.invalidBegin", { msgId, total });
       return true;
     }
@@ -126,10 +126,14 @@ export class ChunkAssembler {
       if (oldest) this.buffers.delete(oldest);
     }
 
+    if (this.cleanupTimer === null) {
+      this.cleanupTimer = this.timers.setInterval(() => this.cleanup(), this.cleanupIntervalMs);
+    }
     this.buffers.set(msgId, {
       total,
       declaredBytes,
-      parts: new Map(),
+      parts: new Array<string>(total),
+      received: 0,
       totalBytes: 0,
       createdAt: this.now(),
     });
@@ -141,7 +145,7 @@ export class ChunkAssembler {
     const idx = typeof msg.idx === "number" ? msg.idx : -1;
     const data = typeof msg.data === "string" ? msg.data : "";
 
-    if (!msgId || idx < 0) return true;
+    if (!msgId || !Number.isInteger(idx) || idx < 0) return true;
 
     const buffer = this.buffers.get(msgId);
     if (!buffer) {
@@ -150,7 +154,7 @@ export class ChunkAssembler {
     }
 
     // Duplicate index — skip
-    if (buffer.parts.has(idx)) {
+    if (buffer.parts[idx] !== undefined) {
       dbg("transport", "chunk.duplicateIdx", { msgId, idx });
       return true;
     }
@@ -169,15 +173,16 @@ export class ChunkAssembler {
         bytes: newSize,
         max: this.maxBytesPerMessage,
       });
-      this.buffers.delete(msgId);
+      this.remove(msgId);
       return true;
     }
 
-    buffer.parts.set(idx, data);
+    buffer.parts[idx] = data;
+    buffer.received++;
     buffer.totalBytes = newSize;
 
     // Check if complete
-    if (buffer.parts.size === buffer.total) {
+    if (buffer.received === buffer.total) {
       this.assembleAndDeliver(msgId, buffer);
     }
 
@@ -191,28 +196,26 @@ export class ChunkAssembler {
     const buffer = this.buffers.get(msgId);
     if (buffer) {
       // If we have all parts, assemble (chunk_end is just a signal)
-      if (buffer.parts.size === buffer.total) {
+      if (buffer.received === buffer.total) {
         this.assembleAndDeliver(msgId, buffer);
       } else {
         dbgWarn("transport", "chunk.endIncomplete", {
           msgId,
-          received: buffer.parts.size,
+          received: buffer.received,
           expected: buffer.total,
         });
-        this.buffers.delete(msgId);
+        this.remove(msgId);
       }
     }
     return true;
   }
 
   private assembleAndDeliver(msgId: string, buffer: ChunkBuffer): void {
-    this.buffers.delete(msgId);
+    this.remove(msgId);
     try {
-      const assembled = Array.from(buffer.parts.entries())
-        .sort(([a], [b]) => a - b)
-        .map(([, part]) => part)
-        .join("");
-      const actualBytes = utf8ByteLength(assembled);
+      // The server splits at UTF-8 scalar boundaries. Each chunk has
+      // already been measured; avoid encoding an entire 10 MiB message twice.
+      const actualBytes = buffer.totalBytes;
       if (buffer.declaredBytes !== null && actualBytes !== buffer.declaredBytes) {
         dbgWarn("transport", "chunk.sizeMismatch", {
           msgId,
@@ -221,7 +224,7 @@ export class ChunkAssembler {
         });
         return;
       }
-      this.onComplete?.(assembled);
+      this.onComplete?.(buffer.parts.join(""));
     } catch (e) {
       dbgWarn("transport", "chunk.assemblyError", { msgId, error: e });
     }
@@ -235,25 +238,29 @@ export class ChunkAssembler {
         dbgWarn("transport", "chunk.timeout", {
           msgId,
           age: now - buffer.createdAt,
-          received: buffer.parts.size,
+          received: buffer.received,
           expected: buffer.total,
         });
-        this.buffers.delete(msgId);
+        this.remove(msgId);
       }
     }
   }
 
-  /** Clear all buffers (for disposal or reconnect) */
-  clear(): void {
-    this.buffers.clear();
+  private remove(id: string): void {
+    this.buffers.delete(id);
+    if (this.buffers.size === 0) this.clear();
   }
 
-  dispose(): void {
+  clear(): void {
     if (this.cleanupTimer !== null) {
       this.timers.clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
     this.buffers.clear();
+  }
+
+  dispose(): void {
+    this.clear();
     this.onComplete = null;
   }
 }

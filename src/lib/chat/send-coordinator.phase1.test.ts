@@ -62,6 +62,28 @@ describe("SendCoordinator (Phase 1 surface)", () => {
     expect(coordinator.busy).toBe(false);
   });
 
+  it("resolves on backend acknowledgment even if the transport never returns", async () => {
+    const pending = deferred();
+    const { promise, clientMessageId } = submit({ transport: () => pending.promise });
+    coordinator.acknowledge("run-1", clientMessageId);
+    await expect(promise).resolves.toEqual({ clientMessageId });
+    expect(coordinator.busy).toBe(false);
+    pending.reject(new Error("late transport failure"));
+    await Promise.resolve();
+    expect(events.map((event) => event.state)).toEqual(["submitting", "accepted"]);
+  });
+
+  it("rejects an aborted submission without waiting for its transport", async () => {
+    const pending = deferred();
+    const { promise } = submit({ transport: () => pending.promise });
+    const result = expect(promise).rejects.toThrow("Session stopped");
+    coordinator.abort("run-1", "Session stopped");
+    await result;
+    expect(coordinator.busy).toBe(false);
+    pending.reject(new Error("late transport failure"));
+    await Promise.resolve();
+  });
+
   it("transitions to failed on transport rejection", async () => {
     const transport = vi.fn().mockRejectedValue(new Error("NotConnected"));
     const { promise } = submit({ transport });

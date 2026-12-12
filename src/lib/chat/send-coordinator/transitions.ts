@@ -88,6 +88,7 @@ export function completeWithAccepted(ctx: TransitionContext, record: InFlightRec
   };
   ctx.onAccepted?.(event);
   emitToListeners(ctx.listeners, event);
+  record.resolve({ clientMessageId: record.clientMessageId });
 }
 
 /**

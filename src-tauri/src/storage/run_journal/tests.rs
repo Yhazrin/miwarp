@@ -446,3 +446,19 @@ fn degraded_journal_allows_known_acceptance_but_blocks_unknown_ids() {
     assert!(error.contains("journal is degraded"));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn token_deltas_do_not_open_a_journal_or_require_metadata() {
+    let run_id = format!("no-meta-{}", uuid::Uuid::new_v4());
+    project_bus_event(
+        &run_id,
+        1,
+        &BusEvent::MessageDelta {
+            run_id: run_id.clone(),
+            text: "token".into(),
+            parent_tool_use_id: None,
+        },
+    )
+    .unwrap();
+    assert!(!crate::storage::run_dir(&run_id).exists());
+}

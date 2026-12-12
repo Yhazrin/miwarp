@@ -54,56 +54,6 @@ pub fn camel_to_snake(s: &str) -> String {
 
 /// stop_run logic extracted from commands::runs::stop_run
 pub async fn stop_run_impl(id: String, state: &AppState) -> Result<bool, String> {
-    use crate::agent::session_actor::ActorCommand;
-    use crate::models::RunStatus;
-
-    log::debug!("[dispatch] stop_run_impl: id={}", id);
-
-    // Try actor session first
-    let actor_stopped = {
-        let handle = {
-            let mut map = state.sessions.lock().await;
-            map.remove(&id)
-        };
-        if let Some(handle) = handle {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            if handle
-                .cmd_tx
-                .send(ActorCommand::Stop { reply: reply_tx })
-                .await
-                .is_ok()
-            {
-                let _ = reply_rx.await;
-            }
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(5), handle.join_handle).await;
-            true
-        } else {
-            false
-        }
-    };
-
-    if actor_stopped {
-        if let Err(e) = crate::storage::runs::update_status(
-            &id,
-            RunStatus::Stopped,
-            None,
-            Some("Stopped by user".to_string()),
-        ) {
-            log::warn!("[dispatch] stop_run: failed to update status: {}", e);
-        }
-        return Ok(true);
-    }
-
-    // Fall through to pipe mode (Codex)
-    crate::agent::stream::stop_process(&state.process_map, &id).await;
-    if let Err(e) = crate::storage::runs::update_status(
-        &id,
-        RunStatus::Stopped,
-        None,
-        Some("Stopped by user".to_string()),
-    ) {
-        log::warn!("[dispatch] stop_run: failed to update status: {}", e);
-    }
-    Ok(true)
+    crate::commands::runs::stop_run_inner(id, state.sessions.clone(), state.process_map.clone())
+        .await
 }

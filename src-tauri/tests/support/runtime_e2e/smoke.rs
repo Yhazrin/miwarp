@@ -77,8 +77,9 @@ pub fn run_resume_smoke(
     match runtime {
         "claude" => run_claude_resume_smoke(&binary, workspace, session_id, timeout),
         "mimo" => run_mimo_resume_smoke(&binary, workspace, session_id, timeout),
-        "opencode" => run_opencode_resume_smoke(&binary, workspace, session_id, timeout),
-        "codex" => Err("codex resume requires thread id; skipped unless captured".into()),
+        "opencode" | "codex" => {
+            run_pipe_resume_smoke(runtime, &binary, workspace, session_id, timeout)
+        }
         _ => Err(format!("resume unsupported for runtime: {runtime}")),
     }
 }
@@ -244,7 +245,8 @@ fn run_mimo_resume_smoke(
     )
 }
 
-fn run_opencode_resume_smoke(
+fn run_pipe_resume_smoke(
+    runtime: &str,
     binary: &str,
     workspace: &Path,
     session_id: &str,
@@ -254,10 +256,9 @@ fn run_opencode_resume_smoke(
         permission_mode: Some("bypassPermissions".to_string()),
         ..Default::default()
     };
-    let (_, args) =
-        build_agent_command("opencode", SMOKE_PROMPT, &settings, true, Some(session_id))
-            .map_err(|e| e.to_string())?;
-    run_pipe_smoke_with_args("opencode", binary, workspace, &args, timeout)
+    let (_, args) = build_agent_command(runtime, SMOKE_PROMPT, &settings, true, Some(session_id))
+        .map_err(|e| e.to_string())?;
+    run_pipe_smoke_with_args(runtime, binary, workspace, &args, timeout)
 }
 
 fn run_pipe_smoke(
@@ -309,7 +310,7 @@ fn run_pipe_smoke_with_args(
         detail: String::new(),
     };
 
-    let mut codex_parser = pipe_parser::CodexStdoutParser;
+    let mut codex_parser = pipe_parser::CodexStdoutParser::default();
     let mut opencode_parser = pipe_parser::OpenCodeStdoutParser::default();
     let reader = BufReader::new(stdout);
 

@@ -5,6 +5,26 @@ All notable changes to MiWarp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-13
+
+### 聊天与模型
+
+- Codex 按原线程续聊，可直接发送图片。模型和推理档位从本机 CLI 读取，按运行时保存，切换时不再套用其他工具的设置。
+- Codex、OpenCode 使用聊天时间线。Codex 命令单独显示，回复、用量、失败和停止状态随会话保存。旧版文字记录可以直接回放。
+- 修复切换项目时草稿归属、分屏串话、重复显示增量和停止后立即续聊的冲突。
+
+### 性能与可靠性
+
+- 长对话按新到的片段更新，减少逐帧复制。历史列表使用增量同步，删除的会话不会被旧缓存重新带回。
+- 断线后清理旧请求和分片，合并同时发起的连接。终端和代码高亮按需加载。
+- 更新中心显示 CLI 安装来源、当前版本和可用更新。下载或安装期间的自动检查保留更新进度。
+
+### 安装
+
+- macOS：通用 DMG，支持 Apple 芯片和 Intel。Windows x64：可选 EXE 或 MSI。
+- 已安装用户可以从应用内检查更新。更新包使用 MiWarp 更新密钥签名；macOS 应用采用临时签名，未做 Apple 公证。
+- 本次发布桌面端，不包含移动端安装包。
+
 ## [1.1.0-rc.1] - 2026-06-25
 
 > **主题**：Open Agent Workbench。

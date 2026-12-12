@@ -18,7 +18,7 @@ const DB_VERSION = 3;
 const STORE_NAME = "snapshots";
 
 /** Bump when reducer logic changes to invalidate all cached snapshots. */
-const SNAPSHOT_VERSION = 3;
+const SNAPSHOT_VERSION = 4;
 
 /** Max cached snapshots. Evicts least-recently-accessed when exceeded. */
 const MAX_ENTRIES = 200;

@@ -1,10 +1,47 @@
-use crate::models::{now_iso, BusEvent};
+use crate::models::{now_iso, BusEvent, RunEvent, RunEventType};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use super::core::{events_path, is_durable_event, next_seq, sync_events_dir, RunWriter};
+use super::core::{events_path, is_durable_event, recover_cursor, sync_events_dir, RunWriter};
+
+#[derive(serde::Serialize)]
+struct Envelope<'a> {
+    _bus: bool,
+    seq: u64,
+    ts: &'a str,
+    event: &'a BusEvent,
+}
+
+impl RunWriter {
+    fn append(
+        &mut self,
+        record: &impl serde::Serialize,
+        durable: bool,
+        run_id: &str,
+    ) -> Result<(), String> {
+        // Write a whole row in one append. Readers see live, non-durable
+        // tokens as well; only durability boundaries pay the cost of fsync.
+        let mut line = serde_json::to_vec(record).map_err(|e| format!("serialize: {e}"))?;
+        line.push(b'\n');
+        self.file
+            .write_all(&line)
+            .map_err(|e| format!("write events.jsonl: {e}"))?;
+        self.next_seq += 1;
+        if durable {
+            self.sync(run_id)?;
+        }
+        Ok(())
+    }
+
+    fn sync(&self, run_id: &str) -> Result<(), String> {
+        self.file
+            .sync_data()
+            .map_err(|e| format!("sync_data events.jsonl: {e}"))?;
+        sync_events_dir(&super::super::run_dir(run_id))
+    }
+}
 
 pub struct EventWriter {
     inner: Mutex<HashMap<String, Arc<Mutex<RunWriter>>>>,
@@ -23,41 +60,57 @@ impl EventWriter {
         }
     }
 
-    /// Get or create the per-run RunWriter (seq + persistent BufWriter).
+    /// Get or create the per-run writer shared by the CLI and event bus.
     /// Returns Err when the events file cannot be opened (invalid run_id path,
     /// permission, etc.) — never panics; callers must surface the error.
     fn get_or_create_run(&self, run_id: &str) -> Result<Arc<Mutex<RunWriter>>, String> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // GC: drop entries whose per-run Arc has no other holders (session ended)
-        if map.len() > 50 {
-            map.retain(|_, v| Arc::strong_count(v) > 1);
-        }
         if let Some(existing) = map.get(run_id) {
             return Ok(existing.clone());
         }
-        let start_seq = next_seq(run_id);
+        if map.len() >= 50 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         let dir = super::super::run_dir(run_id);
-        let _ = super::super::ensure_dir(&dir);
-        let path = events_path(run_id);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        super::super::ensure_dir(&dir)
             .map_err(|e| format!("failed to open events.jsonl for run_id={run_id}: {e}"))?;
-        let writer = Arc::new(Mutex::new(RunWriter {
-            next_seq: start_seq,
-            writer: BufWriter::new(file),
-        }));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(events_path(run_id))
+            .map_err(|e| format!("failed to open events.jsonl for run_id={run_id}: {e}"))?;
+        let (next_seq, needs_separator) =
+            recover_cursor(&mut file).map_err(|e| format!("read last events.jsonl record: {e}"))?;
+        if needs_separator {
+            file.write_all(b"\n")
+                .map_err(|e| format!("terminate last record: {e}"))?;
+        }
+        let writer = Arc::new(Mutex::new(RunWriter { next_seq, file }));
         map.insert(run_id.to_string(), writer.clone());
         Ok(writer)
     }
 
-    /// Write an event with a caller-supplied timestamp. If `durable` is true,
-    /// the write is immediately flushed + fsync'd + dir-sync'd. Otherwise the
-    /// data sits in the BufWriter and is group-committed on the next durable
-    /// write or when the OS flushes dirty pages.
-    ///
-    /// Returns the assigned monotonic seq.
+    pub fn append_event(
+        &self,
+        run_id: &str,
+        event_type: RunEventType,
+        payload: serde_json::Value,
+    ) -> Result<(), String> {
+        let handle = self.get_or_create_run(run_id)?;
+        let mut run = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let durable = matches!(event_type, RunEventType::User);
+        let event = RunEvent {
+            id: uuid::Uuid::new_v4().to_string()[..12].to_string(),
+            task_id: run_id.to_owned(),
+            seq: run.next_seq,
+            event_type,
+            payload,
+            timestamp: now_iso(),
+        };
+        run.append(&event, durable, run_id)
+    }
+
     fn write_inner(
         &self,
         run_id: &str,
@@ -65,43 +118,24 @@ impl EventWriter {
         ts: &str,
         durable: bool,
     ) -> Result<u64, String> {
-        let run_arc = self.get_or_create_run(run_id)?;
-
-        let mut run = run_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let current = run.next_seq;
-        run.next_seq = current + 1;
-
-        let envelope = serde_json::json!({
-            "_bus": true,
-            "seq": current,
-            "ts": ts,
-            "event": event,
-        });
-        let line =
-            serde_json::to_string(&envelope).map_err(|e| format!("serialize failed: {}", e))?;
-        writeln!(run.writer, "{}", line)
-            .map_err(|e| format!("write events.jsonl failed: {}", e))?;
-
-        if durable {
-            // Source-of-truth contract: terminal state, permission gates, and
-            // user messages must survive a crash. Flush + fdatasync + dir-sync.
-            run.writer
-                .flush()
-                .map_err(|e| format!("flush events.jsonl failed: {}", e))?;
-            run.writer
-                .get_ref()
-                .sync_data()
-                .map_err(|e| format!("sync_data events.jsonl failed: {}", e))?;
-            let dir = super::super::run_dir(run_id);
-            sync_events_dir(dir.as_path())?;
-        }
-
-        Ok(current)
+        let handle = self.get_or_create_run(run_id)?;
+        let mut run = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = run.next_seq;
+        run.append(
+            &Envelope {
+                _bus: true,
+                seq,
+                ts,
+                event,
+            },
+            durable,
+            run_id,
+        )?;
+        Ok(seq)
     }
 
     /// Atomically assign seq + write to events.jsonl (both under the same per-run lock).
     /// Returns `Err` if any step fails (dir creation, serialization, file I/O).
-    /// Uses group commit: non-durable events are buffered, durable events fsync.
     pub fn write_bus_event(&self, run_id: &str, event: &BusEvent) -> Result<(), String> {
         log::trace!("[storage/events] write_bus_event: run_id={}", run_id);
         let durable = is_durable_event(event);
@@ -110,7 +144,6 @@ impl EventWriter {
     }
 
     /// Like `write_bus_event` but uses a caller-supplied timestamp and returns the assigned seq.
-    /// Uses group commit: non-durable events are buffered, durable events fsync.
     pub fn write_bus_event_with_ts(
         &self,
         run_id: &str,
@@ -134,16 +167,8 @@ impl EventWriter {
             map.get(run_id).cloned()
         };
         if let Some(run_arc) = run_arc {
-            let mut run = run_arc.lock().unwrap_or_else(|e| e.into_inner());
-            run.writer
-                .flush()
-                .map_err(|e| format!("flush events.jsonl failed: {}", e))?;
-            run.writer
-                .get_ref()
-                .sync_data()
-                .map_err(|e| format!("sync_data events.jsonl failed: {}", e))?;
-            let dir = super::super::run_dir(run_id);
-            sync_events_dir(dir.as_path())?;
+            let run = run_arc.lock().unwrap_or_else(|e| e.into_inner());
+            run.sync(run_id)?;
         }
         Ok(())
     }

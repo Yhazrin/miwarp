@@ -76,10 +76,17 @@ impl RuntimeControlPlane {
 
     pub fn list(&self, force: bool) -> RuntimeControlPlaneList {
         let adapters = all_adapters();
-        let mut runtimes = Vec::with_capacity(adapters.len());
-        for adapter in adapters {
-            runtimes.push(self.snapshot_for(adapter.as_ref(), force));
-        }
+        // Bound concurrency to one worker per registered runtime. Preserve registry order.
+        let runtimes = std::thread::scope(|scope| {
+            let probes: Vec<_> = adapters
+                .into_iter()
+                .map(|adapter| scope.spawn(move || self.snapshot_for(adapter.as_ref(), force)))
+                .collect();
+            probes
+                .into_iter()
+                .map(|worker| worker.join().expect("runtime probe"))
+                .collect()
+        });
         let default_runtime_id = self
             .default_runtime_id
             .read()
@@ -186,12 +193,15 @@ impl RuntimeControlPlane {
 
     pub fn descriptor_for(&self, runtime_id: &str) -> Option<RuntimeDescriptor> {
         let adapter = adapter_for_id(runtime_id)?;
-        let snapshot = adapter.probe();
+        let snapshot = self.snapshot_for(adapter.as_ref(), false);
         let version = snapshot.version.as_deref().and_then(parse_runtime_version);
         Some(RuntimeDescriptor::local(
             adapter.runtime_id(),
             adapter.kind(),
-            crate::models::RuntimeProtocolKind::StreamJson,
+            match adapter.kind() {
+                crate::models::AgentRuntimeKind::Codex => crate::models::RuntimeProtocolKind::Pipe,
+                _ => crate::models::RuntimeProtocolKind::StreamJson,
+            },
             snapshot.binary_path.clone().unwrap_or_default(),
             version.unwrap_or(RuntimeVersion::Unknown),
             adapter.capabilities(),

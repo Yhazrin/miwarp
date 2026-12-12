@@ -1,5 +1,4 @@
 <script lang="ts">
-  import "@xterm/xterm/css/xterm.css";
   import { onMount } from "svelte";
   import { dbg } from "$lib/utils/debug";
 
@@ -19,28 +18,39 @@
   let terminal: import("@xterm/xterm").Terminal | undefined = $state();
   let fitAddon: import("@xterm/addon-fit").FitAddon | undefined = $state();
 
+  const pending: Array<string | Uint8Array> = [];
+
+  function write(data: string | Uint8Array) {
+    if (terminal) terminal.write(data);
+    else pending.push(data);
+  }
+
   export function writeData(data: Uint8Array) {
-    terminal?.write(data);
+    write(data);
   }
 
   export function writeText(text: string) {
-    terminal?.write(text);
+    write(text);
   }
 
   export function clear() {
+    pending.length = 0;
     terminal?.clear();
   }
 
   onMount(() => {
+    let disposed = false;
     let resizeObserver: ResizeObserver | undefined;
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
     (async () => {
-      const { Terminal } = await import("@xterm/xterm");
-      const { FitAddon } = await import("@xterm/addon-fit");
-      const { WebLinksAddon } = await import("@xterm/addon-web-links");
-
-      if (!containerEl) return;
+      const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
+        import("@xterm/xterm"),
+        import("@xterm/addon-fit"),
+        import("@xterm/addon-web-links"),
+        import("@xterm/xterm/css/xterm.css"),
+      ]);
+      if (disposed || !containerEl) return;
 
       const hasInput = !!onDataProp;
       const term = new Terminal({
@@ -91,6 +101,8 @@
       }
 
       terminal = term;
+      for (const data of pending) term.write(data);
+      pending.length = 0;
       fitAddon = fit;
 
       // Resize observer with debounce
@@ -116,6 +128,8 @@
     })();
 
     return () => {
+      disposed = true;
+      pending.length = 0;
       clearTimeout(resizeTimer);
       resizeObserver?.disconnect();
       terminal?.dispose();

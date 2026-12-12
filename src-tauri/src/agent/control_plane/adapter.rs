@@ -39,32 +39,44 @@ pub fn resolve_binary(candidates: &[&str]) -> Option<String> {
     None
 }
 
-pub fn run_probe(binary: &str, args: &[&str], timeout_ms: u64) -> Result<String, String> {
-    let aug_path = crate::agent::claude_stream::augmented_path();
-    let output = std::process::Command::new(binary)
+/// Keep non-interactive probes bounded, including when a CLI tries to open a login prompt.
+pub(crate) async fn probe_output(
+    binary: &str,
+    args: &[&str],
+    timeout_ms: u64,
+) -> Result<std::process::Output, String> {
+    use crate::process_ext::HideConsole;
+    let mut command = tokio::process::Command::new(binary);
+    command
         .args(args)
-        .env("PATH", &aug_path)
-        .output()
-        .map_err(|e| format!("spawn {}: {}", binary, e))?;
+        .env("PATH", crate::agent::claude_stream::augmented_path())
+        .stdin(std::process::Stdio::null())
+        .hide_console()
+        .kill_on_drop(true);
+    tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        command.output(),
+    )
+    .await
+    .map_err(|_| format!("{binary} probe timed out after {timeout_ms}ms"))?
+    .map_err(|e| format!("spawn {binary}: {e}"))
+}
+
+/// RuntimeAdapter is synchronous. Its callers execute on the blocking pool.
+pub fn run_probe(binary: &str, args: &[&str], timeout_ms: u64) -> Result<String, String> {
+    let output = tauri::async_runtime::block_on(probe_output(binary, args, timeout_ms))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("{} {:?} failed: {}", binary, args, stderr.trim()));
     }
-    let _ = timeout_ms;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 pub fn parse_version_line(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(
-        trimmed
-            .find(' ')
-            .map(|i| trimmed[..i].to_string())
-            .unwrap_or_else(|| trimmed.to_string()),
-    )
+    raw.split_whitespace()
+        .map(|part| part.trim_matches(['(', ')', ',']).trim_start_matches('v'))
+        .find(|part| part.starts_with(|c: char| c.is_ascii_digit()) && part.contains('.'))
+        .map(str::to_owned)
 }
 
 pub fn base_health(runtime_id: &str, state: RuntimeHealthState) -> RuntimeHealth {
@@ -156,4 +168,33 @@ pub fn empty_mcp() -> CapabilityField<Vec<McpServerInfo>> {
 
 pub fn empty_skills() -> CapabilityField<Vec<RuntimeSkillInfo>> {
     CapabilityField::Supported { value: vec![] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_cli_versions_before_or_after_tool_name() {
+        assert_eq!(
+            parse_version_line("codex-cli 0.166.0").as_deref(),
+            Some("0.166.0")
+        );
+        assert_eq!(
+            parse_version_line("2.1.303 (Claude Code)").as_deref(),
+            Some("2.1.303")
+        );
+        assert_eq!(
+            parse_version_line("mimo v1.4.0-beta.1").as_deref(),
+            Some("1.4.0-beta.1")
+        );
+        assert!(parse_version_line("unavailable").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stops_stalled_cli() {
+        let error = probe_output("/bin/sleep", &["10"], 50).await.unwrap_err();
+        assert!(error.contains("timed out"));
+    }
 }

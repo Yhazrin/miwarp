@@ -156,11 +156,12 @@ pub fn detect_ccswitch() -> InstallInfo {
 /// Requires the cask token (e.g. `cc-switch`) and the binary name (e.g. `CC-Switch`).
 #[cfg(target_os = "macos")]
 pub fn detect_via_brew_cask(cask: &str, binary: &str) -> Option<InstallInfo> {
-    crate::agent::claude_stream::which_binary("brew")?;
+    let brew = crate::agent::claude_stream::which_binary("brew")?;
     // `brew list --cask <name> --versions` prints the version (or fails with
     // a non-zero exit if the cask isn't installed). Treat non-zero as "not
     // installed via brew" so callers can try the next detection path.
-    let output = Command::new("brew")
+    let output = Command::new(brew)
+        .env("PATH", crate::agent::claude_stream::augmented_path())
         .args(["list", "--cask", cask, "--versions"])
         .hide_console()
         .output()
@@ -707,16 +708,6 @@ fn install_msi(_msi: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fixture_release() -> GitHubRelease {
-        // Reserved for future tests that need the full mixed-OS asset list.
-        // Currently each test inlines its own minimal release to make the
-        // platform expectation obvious.
-        GitHubRelease {
-            tag_name: "v0.0.0".to_string(),
-            assets: vec![],
-        }
-    }
 
     #[test]
     fn pick_release_asset_for_matches_macos_arm64() {

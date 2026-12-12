@@ -25,7 +25,16 @@ pub mod teams;
 
 use std::path::PathBuf;
 
+/// An explicit, absolute profile directory keeps preview builds and test
+/// sessions separate from the user's default history. Never resolve it relative
+/// to a project cwd, which can change between CLI launches.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MIWARP_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return dir;
+    }
     home_dir()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))

@@ -224,6 +224,9 @@ async fn test_api_connectivity_success_200() {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let _ = AsyncReadExt::read(&mut stream, &mut buf).await;
+                // A loopback response can finish in <1 ms. Supply a known
+                // delay so the test exercises the actual elapsed-time field.
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
                 let body = r#"{"content":[{"text":"Hello!"}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -237,7 +240,7 @@ async fn test_api_connectivity_success_200() {
         let result = test_api_inner("test-key", &url, "ANTHROPIC_API_KEY", "test-model").await;
         assert!(result.success);
         assert!(!result.partial);
-        assert!(result.latency_ms > 0);
+        assert!(result.latency_ms >= 3);
         assert_eq!(result.reply, Some("Hello!".to_string()));
         assert!(result.error.is_none());
     });

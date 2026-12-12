@@ -192,7 +192,7 @@
         bind:this={promptRef}
         agent={store.agent}
         running={store.isActivelyRunning}
-        disabled={inputBlockedByPermission || store.phase === "loading"}
+        disabled={inputBlockedByPermission || store.isLoading}
         busy={sendBusy}
         pendingPermission={store.hasInlinePermission}
         hasRun={!!store.run}

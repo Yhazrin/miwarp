@@ -68,6 +68,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Check shipped JavaScript budgets
+        run: npm run arch:perf-budget:runtime
+
   # ── Rust lint: fmt + clippy (Linux only — these are platform-independent) ──
   rust-lint:
     name: Rust lint

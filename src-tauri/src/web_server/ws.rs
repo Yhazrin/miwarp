@@ -211,8 +211,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
     let session_b = session.clone();
     let state_for_read = state.clone();
 
+    // The connection owns all tasks. Dropping an ordinary JoinHandle
+    // detaches it and keeps subscriptions alive after the socket closes.
+    let mut tasks = tokio::task::JoinSet::new();
     // Task: forward A-class broadcast events to WS client
-    let a_forward = tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             match a_rx.recv().await {
                 Ok(msg) => {
@@ -326,7 +329,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
     });
 
     // Task: forward B-class broadcast events to WS client
-    let b_forward = tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             match b_rx.recv().await {
                 Ok(msg) => {
@@ -363,7 +366,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
     let session_cmd = session.clone();
     let state_cmd = state.clone();
 
-    let cmd_loop = tokio::spawn(async move {
+    tasks.spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
                 Message::Text(text) => {
@@ -478,6 +481,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
                             sess.subscriptions.remove(run_id);
                             sess.replay_buffer.remove(run_id);
                             sess.replaying.remove(run_id);
+                            drop(sess);
 
                             send_result(&ws_tx_cmd, &id, json!({"ok": true})).await;
                         }
@@ -512,7 +516,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
     let state_hb = state.clone();
     let ws_tx_hb = ws_tx.clone();
 
-    let heartbeat_task = tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         let session_token_ver = state_hb
             .token_version
@@ -564,7 +568,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
                         }
                     }
                     // Send ping keepalive
-                    let _ = ws_tx_hb.lock().await.send(Message::Ping(vec![])).await;
+                    if ws_tx_hb.lock().await.send(Message::Ping(vec![])).await.is_err() { return; }
                 }
                 _ = shutdown_rx.recv() => {
                     log::debug!("[ws] token rotated, closing connection");
@@ -584,17 +588,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_subject: auth::WsAut
         }
     });
 
-    // Wait for any task to finish (client disconnect or channel close)
-    tokio::select! {
-        _ = a_forward => {},
-        _ = b_forward => {},
-        _ = cmd_loop => {},
-        _ = heartbeat_task => {
-            log::debug!("[ws] heartbeat/shutdown triggered connection close");
-        },
-    }
-
+    finish_connection(tasks).await;
     log::debug!("[ws] connection closed");
+}
+
+async fn finish_connection(mut tasks: tokio::task::JoinSet<()>) {
+    if let Some(Err(error)) = tasks.join_next().await {
+        log::warn!("[ws] connection task failed: {error}");
+    }
+    tasks.shutdown().await;
 }
 
 /// Flush the replay buffer for a run: send buffered events with seq > checkpoint,
@@ -645,9 +647,8 @@ async fn flush_replay_buffer(
         };
         // replaying still true → a_forward continues buffering, no out-of-order
 
-        let effective_checkpoint = checkpoint.max(max_seq);
         for event in &buffer {
-            if event.seq <= effective_checkpoint {
+            if event.seq <= checkpoint.max(max_seq) {
                 continue;
             }
             if send_envelope(ws_tx, &event.envelope).await.is_err() {
@@ -710,7 +711,7 @@ async fn replay_events(
     .map_err(|e| format!("spawn_blocking failed: {}", e))?;
 
     let replayed = events.len();
-    for event in &events {
+    for event in events {
         let seq = event.get("_seq").and_then(|v| v.as_u64()).unwrap_or(0);
 
         let envelope = json!({
@@ -746,6 +747,19 @@ async fn replay_events(
 #[cfg(test)]
 mod tests {
     use super::{split_utf8_chunks, WS_CHUNK_PAYLOAD};
+
+    #[tokio::test]
+    async fn closing_connection_releases_every_subscription() {
+        let (sender, receiver) = tokio::sync::broadcast::channel::<u8>(1);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut rx = receiver;
+            let _ = rx.recv().await;
+        });
+        tasks.spawn(async {});
+        super::finish_connection(tasks).await;
+        assert_eq!(sender.receiver_count(), 0);
+    }
 
     #[test]
     fn utf8_chunks_round_trip_ascii() {

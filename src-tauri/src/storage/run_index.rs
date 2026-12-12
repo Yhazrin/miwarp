@@ -12,10 +12,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 const CACHE_TTL_SECS: u64 = 120;
 
 // ── Types ──
@@ -56,9 +57,11 @@ struct Manifest {
 
 struct CachedIndex {
     computed_at: Instant,
-    entries: Vec<RunIndexEntry>,
+    entries: Arc<[RunIndexEntry]>,
+    revision: u64,
 }
 
+static REVISION: AtomicU64 = AtomicU64::new(0);
 static CACHE: std::sync::LazyLock<Mutex<Option<CachedIndex>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
@@ -75,7 +78,7 @@ fn manifest_path() -> PathBuf {
 }
 
 /// Atomically write content to `path` (write .tmp -> set 0o600 -> rename).
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, content).map_err(|e| format!("write tmp: {e}"))?;
 
@@ -167,7 +170,7 @@ pub fn scan_run(run_id: &str, events_path: &Path, meta_json: &serde_json::Value)
 
     // Cost: detect per-turn vs cumulative based on source field.
     // CLI imports have per-turn cost (no num_turns), native sessions have cumulative cost.
-    let is_per_turn_cost = meta_json.get("source").and_then(|v| v.as_str()) == Some("cli_import");
+    let is_per_turn_cost = meta_json["source"] == "cli_import" || meta_json["agent"] == "codex";
     let mut total_cost: f64 = 0.0;
     let mut prev_cost: f64 = 0.0;
     let mut peak_cost: f64 = 0.0;
@@ -403,41 +406,35 @@ fn calc_duration_ms(started: &str, ended: Option<&str>) -> Option<u64> {
 
 // ── Index management ──
 
-/// Build or incrementally update the run index.
-pub fn build_or_update_index() -> Result<Vec<RunIndexEntry>, String> {
-    // Fast path: check cache TTL
-    {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref cached) = *cache {
-            if cached.computed_at.elapsed().as_secs() < CACHE_TTL_SECS {
-                log::debug!("[run_index] cache hit ({} entries)", cached.entries.len());
-                return Ok(cached.entries.clone());
-            }
-        }
-    }
+fn cached_entries() -> Option<Arc<[RunIndexEntry]>> {
+    let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .as_ref()
+        .filter(|c| {
+            c.revision == REVISION.load(Ordering::Acquire)
+                && c.computed_at.elapsed().as_secs() < CACHE_TTL_SECS
+        })
+        .map(|c| c.entries.clone())
+}
 
-    // Acquire compute lock (prevents concurrent rebuilds)
+/// Readers share one immutable snapshot. A metadata write during rebuild
+/// invalidates that snapshot for the next caller, not an in-flight reader.
+pub fn build_or_update_index() -> Result<Arc<[RunIndexEntry]>, String> {
+    if let Some(entries) = cached_entries() {
+        return Ok(entries);
+    }
     let _lock = COMPUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    // Double-check cache after acquiring lock
-    {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref cached) = *cache {
-            if cached.computed_at.elapsed().as_secs() < CACHE_TTL_SECS {
-                return Ok(cached.entries.clone());
-            }
-        }
+    if let Some(entries) = cached_entries() {
+        return Ok(entries);
     }
-
+    let revision = REVISION.load(Ordering::Acquire);
     log::debug!("[run_index] rebuilding index");
     let start = Instant::now();
 
     let runs_dir = super::runs_dir();
     if !runs_dir.exists() {
         log::debug!("[run_index] no runs dir, returning empty");
-        let entries = vec![];
-        update_cache(entries.clone());
-        return Ok(entries);
+        return Ok(update_cache(vec![], revision));
     }
 
     // Load existing manifest
@@ -451,94 +448,57 @@ pub fn build_or_update_index() -> Result<Vec<RunIndexEntry>, String> {
         existing_by_run.insert(entry.run_id.clone(), entry);
     }
 
-    // Collect current run IDs
-    let mut current_run_ids: HashSet<String> = HashSet::new();
+    let mut live_fingerprints = HashMap::new();
+    let mut changed = false;
+    let directories = fs::read_dir(&runs_dir).map_err(|e| e.to_string())?;
+    for entry in directories.flatten() {
+        let Some(run_id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let events_path = entry.path().join("events.jsonl");
+        let meta_path = entry.path().join("meta.json");
+        let (Some((em, es)), Some((mm, ms))) =
+            (file_fingerprint(&events_path), file_fingerprint(&meta_path))
+        else {
+            continue;
+        };
+        let fingerprint = (em, es, mm, ms);
 
-    if let Ok(dir_entries) = fs::read_dir(&runs_dir) {
-        for entry in dir_entries.flatten() {
-            let run_id = match entry.file_name().to_str() {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            let events_path = entry.path().join("events.jsonl");
-            let meta_path = entry.path().join("meta.json");
-
-            if !events_path.exists() || !meta_path.exists() {
+        // The metadata fingerprint also covers soft deletion. Do not open
+        // and parse every meta.json just to reuse an unchanged row.
+        if manifest.runs.get(&run_id) == Some(&fingerprint) {
+            if let Some(cached) = existing_by_run.remove(&run_id) {
+                all_entries.push(cached);
+                live_fingerprints.insert(run_id, fingerprint);
                 continue;
-            }
-
-            // Read meta.json
-            let meta_content = match fs::read_to_string(&meta_path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let meta_json: serde_json::Value = match serde_json::from_str(&meta_content) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            // Skip soft-deleted runs
-            if meta_json
-                .get("deleted_at")
-                .and_then(|v| v.as_str())
-                .is_some()
-            {
-                continue;
-            }
-
-            current_run_ids.insert(run_id.clone());
-
-            // Dual fingerprint: events.jsonl + meta.json
-            let events_fp = file_fingerprint(&events_path);
-            let meta_fp = file_fingerprint(&meta_path);
-
-            let current_fp = match (events_fp, meta_fp) {
-                (Some((em, es)), Some((mm, ms))) => Some((em, es, mm, ms)),
-                _ => None,
-            };
-            let cached_fp = manifest.runs.get(&run_id).cloned();
-
-            if current_fp == cached_fp
-                && cached_fp.is_some()
-                && existing_by_run.contains_key(&run_id)
-            {
-                // Unchanged - reuse cached entry
-                if let Some(entry) = existing_by_run.remove(&run_id) {
-                    all_entries.push(entry);
-                }
-            } else {
-                // Changed or new - rescan
-                log::debug!("[run_index] scanning run: {}", run_id);
-                let entry = scan_run(&run_id, &events_path, &meta_json);
-                all_entries.push(entry);
-
-                // Update manifest
-                if let Some(fp) = current_fp {
-                    manifest.runs.insert(run_id, fp);
-                }
             }
         }
+        let Ok(meta) = fs::read_to_string(meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta) else {
+            continue;
+        };
+        if meta["deleted_at"].is_string() {
+            continue;
+        }
+        all_entries.push(scan_run(&run_id, &events_path, &meta));
+        live_fingerprints.insert(run_id, fingerprint);
+        changed = true;
     }
 
-    // Remove deleted runs from manifest
-    manifest.runs.retain(|id, _| current_run_ids.contains(id));
-
-    // Write index + manifest atomically
-    let index_content: String = all_entries
-        .iter()
-        .filter_map(|e| {
-            serde_json::to_string(e)
-                .map_err(|e| log::warn!("[run_index] entry serialization failed: {}", e))
-                .ok()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    super::ensure_dir(super::data_dir().as_path()).map_err(|e| e.to_string())?;
-    write_atomic(&index_path(), &index_content)?;
-
-    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    write_atomic(&manifest_path(), &manifest_json)?;
+    if changed || !existing_by_run.is_empty() || manifest.runs.len() != live_fingerprints.len() {
+        manifest.runs = live_fingerprints;
+        let mut index_content = Vec::new();
+        for entry in &all_entries {
+            serde_json::to_writer(&mut index_content, entry).map_err(|e| e.to_string())?;
+            index_content.push(b'\n');
+        }
+        super::ensure_dir(super::data_dir().as_path()).map_err(|e| e.to_string())?;
+        write_atomic(&index_path(), &index_content)?;
+        let manifest_json = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+        write_atomic(&manifest_path(), &manifest_json)?;
+    }
 
     let elapsed = start.elapsed();
     log::debug!(
@@ -547,15 +507,12 @@ pub fn build_or_update_index() -> Result<Vec<RunIndexEntry>, String> {
         elapsed
     );
 
-    update_cache(all_entries.clone());
-    Ok(all_entries)
+    Ok(update_cache(all_entries, revision))
 }
 
 /// Invalidate the in-memory cache (e.g. after a run completes).
 pub fn invalidate_cache() {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = None;
-    log::debug!("[run_index] cache invalidated");
+    REVISION.fetch_add(1, Ordering::Release);
 }
 
 fn load_manifest() -> Manifest {
@@ -594,27 +551,25 @@ fn load_manifest() -> Manifest {
 }
 
 fn load_index_file() -> Vec<RunIndexEntry> {
-    let path = index_path();
-    if !path.exists() {
+    let Ok(file) = fs::File::open(index_path()) else {
         return vec![];
-    }
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return vec![],
     };
-    content
+    BufReader::new(file)
         .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
+        .map_while(Result::ok)
+        .filter_map(|row| serde_json::from_str(&row).ok())
         .collect()
 }
 
-fn update_cache(entries: Vec<RunIndexEntry>) {
+fn update_cache(entries: Vec<RunIndexEntry>, revision: u64) -> Arc<[RunIndexEntry]> {
+    let entries: Arc<[RunIndexEntry]> = entries.into();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *cache = Some(CachedIndex {
         computed_at: Instant::now(),
-        entries,
+        entries: entries.clone(),
+        revision,
     });
+    entries
 }
 
 #[cfg(test)]

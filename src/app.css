@@ -60,26 +60,27 @@ html.theme-transitioning .theme-fade {
    ═══════════════════════════════════════════════════════════ */
 @layer components {
   .glass-panel {
-    background: hsla(var(--miwarp-glass-bg), 0.78);
+    background: hsl(var(--miwarp-glass-bg) / var(--miwarp-material-opacity, 0.86));
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
-    border: 1px solid hsla(var(--miwarp-glass-border), 0.18);
+    border: 1px solid hsl(var(--miwarp-glass-border) / 0.18);
     border-radius: var(--radius);
+    box-shadow: inset 0 1px 0 hsl(0 0% 100% / 0.12);
   }
 
   .glass-card {
-    background: hsla(var(--miwarp-glass-bg), 0.76);
+    background: hsl(var(--miwarp-glass-bg) / var(--miwarp-material-opacity, 0.86));
     backdrop-filter: blur(22px);
     -webkit-backdrop-filter: blur(22px);
-    border: 1px solid hsla(var(--miwarp-glass-border), 0.18);
+    border: 1px solid hsl(var(--miwarp-glass-border) / 0.18);
     border-radius: calc(var(--radius) + 4px);
     transition:
       background-color 200ms ease-out,
       border-color 200ms ease-out;
   }
   .glass-card:hover {
-    border-color: hsla(var(--miwarp-glass-border), 0.2);
-    background: hsla(var(--miwarp-glass-bg), calc(var(--miwarp-glass-opacity, 0.72) + 0.06));
+    border-color: hsl(var(--miwarp-glass-border) / 0.2);
+    background: hsl(var(--miwarp-glass-bg) / var(--miwarp-material-opacity, 0.92));
   }
 
   .link-card {
@@ -1617,7 +1618,7 @@ textarea,
   /* Compact state defaults */
   min-height: 36px;
   border-radius: 18px;
-  background-color: hsl(var(--background) / 0.6);
+  background-color: hsl(var(--background) / var(--miwarp-material-opacity, 0.6));
   /* v1.0.6: blur 24px → 10px, saturate 180% → 125%. The 24px value
      was the "mushy" culprit on macOS — paired with saturate(180%)
      the desktop wallpaper bleeds into vivid color that overwhelms
@@ -2095,7 +2096,7 @@ textarea,
 .statusbar-popover {
   border-radius: 14px;
   border: 1px solid hsl(var(--miwarp-glass-border) / 0.22);
-  background: hsl(var(--miwarp-glass-bg) / 0.94);
+  background: hsl(var(--miwarp-glass-bg) / var(--miwarp-material-opacity, 0.94));
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   box-shadow:
@@ -2140,7 +2141,7 @@ textarea,
 
 .session-island-expanded {
   border-radius: 22px;
-  background-color: hsl(var(--background) / 0.75);
+  background-color: hsl(var(--background) / var(--miwarp-material-opacity, 0.75));
   /* Keep the same optical material while the geometry moves. Jumping from
      10px to 32px blur caused a full WebView repaint exactly when the second
      row opened, which read as a one-frame capsule mutation. */
@@ -2371,7 +2372,7 @@ textarea,
   padding: 0;
 
   /* Tighter border-radius / blur for a chip that hovers above content. */
-  background-color: hsl(var(--background) / 0.82);
+  background-color: hsl(var(--background) / var(--miwarp-material-opacity, 0.82));
   backdrop-filter: blur(18px) saturate(160%);
   -webkit-backdrop-filter: blur(18px) saturate(160%);
   box-shadow:
@@ -2791,4 +2792,81 @@ html.perf-performance:not(.native-glass-enabled) .sidebar-main-corner-bridge {
   box-shadow:
     0 0 0 2px hsl(var(--background)),
     0 0 0 4px hsl(var(--primary) / 0.4);
+}
+
+/* macOS floating controls: a quiet specular edge above readable content.
+   Native sidebar vibrancy remains the backdrop; do not stack another large blur. */
+html.platform-macos:not(.perf-performance) .session-island-shell:not(.notification-capsule) {
+  background-image: linear-gradient(
+    160deg,
+    hsl(0 0% 100% / 0.12),
+    transparent 48%,
+    hsl(0 0% 100% / 0.025)
+  );
+}
+
+:is(.sidebar-container, .session-island-shell, .session-island-expanded)
+  :is(button, a, [role="tab"], input):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+/* Performance mode must also cover shared glass surfaces, not just the sidebar. */
+html.perf-performance {
+  --miwarp-material-opacity: 1;
+}
+html.perf-performance :is(.glass-panel, .glass-card, .session-island-expanded, .statusbar-popover) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
+/* A translucent fill is not a usable fallback when backdrop filtering is absent. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html {
+    --miwarp-material-opacity: 1;
+  }
+  html:not(.native-glass-enabled)
+    :is(.glass-sidebar, .app-main-shell, .sidebar-main-corner-bridge) {
+    background: hsl(var(--sidebar-background)) !important;
+  }
+}
+
+/* Respect the OS preference even when quality mode or native vibrancy is enabled.
+   Opaque surfaces cover the native effect as well as CSS-filtered content. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  html {
+    --miwarp-material-opacity: 1;
+  }
+  html:root
+    :is(
+      .glass-panel,
+      .glass-card,
+      .session-island-shell,
+      .session-island-expanded,
+      .statusbar-popover
+    ) {
+    background-image: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
+    outline: 1px solid hsl(var(--miwarp-glass-border));
+    outline-offset: -1px;
+  }
+  html:root :is(.sidebar-container, .app-main-shell, .sidebar-main-corner-bridge) {
+    background: hsl(var(--sidebar-background)) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  html :is(.native-glass-sidebar, .app-main-shell, .sidebar-main-corner-bridge)::before,
+  html .native-glass-sidebar::after {
+    display: none !important;
+  }
+}
+
+/* Turning off the native material promises a solid sidebar in Appearance. */
+html.native-glass-disabled :is(.sidebar-container, .app-main-shell, .sidebar-main-corner-bridge) {
+  background: hsl(var(--sidebar-background)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }

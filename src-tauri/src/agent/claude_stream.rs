@@ -517,7 +517,10 @@ fn dp0_exe_from_batch_line(line: &str, dp0: &std::path::Path) -> Option<PathBuf>
     if rel.is_empty() {
         return None;
     }
-    Some(dp0.join(rel))
+    // Batch paths use both separators, regardless of the host reading the shim.
+    let mut exe = dp0.to_path_buf();
+    exe.extend(rel.split(['\\', '/']));
+    Some(exe)
 }
 
 /// Known Claude Code npm layout relative to the shim directory.

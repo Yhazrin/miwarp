@@ -28,7 +28,6 @@
   import { refreshInactivePaneSnapshot, splitWorkspaceStore } from "$lib/split";
   import SplitPaneHeader from "./SplitPaneHeader.svelte";
   import SplitPaneSnapshotView from "./SplitPaneSnapshotView.svelte";
-  import type { PaneSnapshotWithRaw } from "$lib/split";
   import type { TaskRun } from "$lib/types";
   import Spinner from "$lib/components/Spinner.svelte";
   import Icon from "$lib/components/Icon.svelte";
@@ -76,7 +75,7 @@
     }
   }
 
-  const snapshot = $derived(pane.cachedSnapshot as PaneSnapshotWithRaw | null);
+  const snapshot = $derived(pane.cachedSnapshot);
   // Only the active pane should forward live data; inactive panes render
   // their cached snapshot instead, so passing the data through is wasted work.
   const headerActiveRunData = $derived(pane.runtimeState === "active" ? activeRunData : null);

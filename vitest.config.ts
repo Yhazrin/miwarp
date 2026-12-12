@@ -8,6 +8,8 @@ export default defineConfig({
     alias: {
       $lib: path.resolve(__dirname, "src/lib"),
       $messages: path.resolve(__dirname, "messages"),
+      "$app/environment": path.resolve(__dirname, "src/test/app-environment.ts"),
+      "$app/navigation": path.resolve(__dirname, "src/test/app-navigation.ts"),
     },
     // Force browser conditions so `import { mount } from "svelte"` resolves
     // to the client build (mount() exists) rather than the server stub

@@ -93,12 +93,12 @@ updateTextFile(
   "apps/ios/MiWarpMobile/project.yml",
   [
     {
-      pattern: /^\s*MARKETING_VERSION: ".*"$/m,
+      pattern: /^[ \t]*MARKETING_VERSION: ".*"$/m,
       replacement: `    MARKETING_VERSION: "${version}"`,
       label: "MARKETING_VERSION",
     },
     {
-      pattern: /^\s*CURRENT_PROJECT_VERSION: ".*"$/m,
+      pattern: /^[ \t]*CURRENT_PROJECT_VERSION: ".*"$/m,
       replacement: `    CURRENT_PROJECT_VERSION: "${buildNumber}"`,
       label: "CURRENT_PROJECT_VERSION",
     },
@@ -151,12 +151,12 @@ updateTextFile(
   "apps/android/MiWarpMobile/app/build.gradle.kts",
   [
     {
-      pattern: /^\s*versionCode = \d+$/m,
+      pattern: /^[ \t]*versionCode = \d+$/m,
       replacement: `        versionCode = ${buildNumber}`,
       label: "versionCode",
     },
     {
-      pattern: /^\s*versionName = ".*"$/m,
+      pattern: /^[ \t]*versionName = ".*"$/m,
       replacement: `        versionName = "${version}"`,
       label: "versionName",
     },

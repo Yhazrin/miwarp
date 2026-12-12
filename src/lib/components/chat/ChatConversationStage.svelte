@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getAgentPreferences } from "$lib/stores/agent-settings-cache.svelte";
   import type { SessionStore } from "$lib/stores/session-store.svelte";
   import type { UserSettings } from "$lib/types";
   import type { ProcessVisibility } from "$lib/utils/process-visibility";
@@ -213,16 +214,25 @@
   let runtimes = $state<ResolvedRuntime[]>(mergeRuntimeAvailability({}));
   let runtimesLoading = $state(false);
 
+  function selectRuntime(runtimeId: SupportedRuntimeId) {
+    const agent = runtimeIdToAgent(runtimeId);
+    if (store.agent !== agent) {
+      store.agent = agent;
+      store.model = getAgentPreferences(agent)?.model ?? "";
+    }
+  }
+
   async function loadRuntimeAvailability() {
     runtimesLoading = true;
     try {
       runtimeHubStore.init();
       await runtimeHubStore.refresh();
+      if (!welcomeVisible || store.run || store.isLoading) return;
       runtimes = runtimeHubStore.runtimes;
       if (runtimePickerStore.userPicked) {
         // Preserve the user's manual pick; still reconcile `store.agent` so
         // any pre-mount state stays consistent with the selection.
-        store.agent = runtimeIdToAgent(runtimePickerStore.selected);
+        selectRuntime(runtimePickerStore.selected);
         return;
       }
       const configured = agentToRuntimeId(settings?.default_agent ?? "");
@@ -232,7 +242,7 @@
         runtimes.find((runtime) => runtime.id === preferred && runtime.selectable)?.id ??
         runtimeHubStore.defaultRuntime;
       runtimePickerStore.applyDefault(next);
-      store.agent = runtimeIdToAgent(next);
+      selectRuntime(next);
     } catch {
       runtimes = mergeRuntimeAvailability({});
     } finally {
@@ -254,12 +264,12 @@
 
   function handleRuntimeChange(runtimeId: SupportedRuntimeId) {
     runtimePickerStore.select(runtimeId);
-    store.agent = runtimeIdToAgent(runtimeId);
+    selectRuntime(runtimeId);
   }
 
   function applyRuntimeBeforeSend(runtimeId: SupportedRuntimeId) {
     runtimePickerStore.select(runtimeId);
-    store.agent = runtimeIdToAgent(runtimeId);
+    selectRuntime(runtimeId);
   }
 
   // ── Text selection toolbar ──
@@ -337,7 +347,7 @@
 
 <div class="chat-conversation-stage relative flex flex-1 min-h-0 overflow-hidden">
   <div class="absolute inset-0 min-h-0 overflow-hidden">
-    {#if !store.run || store.useStreamSession}
+    {#if !store.run || store.useChatTimeline}
       <!-- API mode: chat messages -->
       <div
         class="chat-messages-scroll h-full overflow-y-auto relative z-0"
@@ -549,7 +559,7 @@
         </button>
       {/if}
     {:else if store.run && store.run.status !== "pending"}
-      <!-- Pipe/PTY mode only — stream sessions render chat scroll above, never xterm. -->
+      <!-- Plain, unstructured legacy output only. -->
       <XTerminalComponent
         bind:this={xtermRef}
         onResize={handleTermResize}

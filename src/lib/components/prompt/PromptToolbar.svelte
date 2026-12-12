@@ -48,6 +48,7 @@
     running = false,
     onInterrupt,
     canSend = false,
+    busy = false,
     btwMode = false,
     onBtwSend,
     handleBtwSend,
@@ -90,6 +91,7 @@
     running?: boolean;
     onInterrupt?: () => void;
     canSend?: boolean;
+    busy?: boolean;
     btwMode?: boolean;
     onBtwSend?: (question: string) => void;
     handleBtwSend?: () => void;
@@ -158,7 +160,7 @@
 {/if}
 
 <!-- Divider -->
-<div class="w-px h-4 bg-border/30 mx-0.5 shrink-0"></div>
+<div class="min-w-2 flex-1"></div>
 
 <!-- Right toolbar items -->
 {#if showTokenEstimateUi && !compact}
@@ -258,7 +260,7 @@
 {/if}
 
 {#if running && onInterrupt}
-  {#if canSend}
+  {#if canSend || busy}
     {@render sendButton(btwMode)}
   {/if}
   {#if onBtwSend}
@@ -309,10 +311,28 @@
     type="button"
     class="flex shrink-0 items-center justify-center rounded-full transition-[opacity,background-color] duration-200 {sendSizeClass} {sendLookClass}"
     onclick={btw ? handleBtwSend : handleSend}
-    disabled={!canSend}
+    disabled={!canSend || busy}
     title={btw ? t("promptInput_sendSideQuestion") : t("prompt_send")}
-    aria-label={btw ? t("promptInput_sendSideQuestion") : t("prompt_send")}
+    aria-label={busy
+      ? t("send_status_submitting")
+      : btw
+        ? t("promptInput_sendSideQuestion")
+        : t("prompt_send")}
+    aria-busy={busy}
   >
-    <Icon name="arrow-right" size={sendIconSize} />
+    {#if busy}
+      <Icon name="loader-2" size={sendIconSize} class="animate-spin motion-reduce:animate-none" />
+    {:else}
+      <svg
+        class="h-4 w-4"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"><path d="m6 12 6-6 6 6M12 6v12" /></svg
+      >
+    {/if}
   </button>
 {/snippet}

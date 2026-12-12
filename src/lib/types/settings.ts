@@ -225,6 +225,7 @@ export interface CliModelInfo {
   description: string;
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
+  defaultEffort?: string;
   supportsAdaptiveThinking?: boolean;
 }
 

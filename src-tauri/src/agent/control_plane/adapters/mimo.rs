@@ -67,15 +67,14 @@ impl RuntimeAdapter for MimoAdapter {
 
     fn probe(&self) -> RuntimeSnapshot {
         let binary = self.binary();
-        let installed = detect_mimo_version(&binary).is_some();
-        if !installed {
+        let version = detect_mimo_version(&binary);
+        if version.is_none() {
             return missing_binary_snapshot(
                 self.runtime_id(),
                 self.display_name(),
                 "Install MiMo CLI to ~/.mimocode/bin/mimo or PATH",
             );
         }
-        let version = detect_mimo_version(&binary);
         RuntimeSnapshot {
             runtime_id: self.runtime_id().to_string(),
             display_name: self.display_name().to_string(),

@@ -12,6 +12,7 @@ import { dbgWarn } from "$lib/utils/debug";
 
 export interface UIHandlerAPI {
   run: { id: string } | null;
+  error: string;
   useStreamSession: boolean;
   phase: string;
   _setPhase(to: string): void;
@@ -21,18 +22,20 @@ export interface UIHandlerAPI {
 
 export function handleChatDoneImpl(
   store: UIHandlerAPI,
-  _done: { ok: boolean; code: number; error?: string },
+  done: { ok: boolean; code: number; error?: string },
 ): void {
   if (!store.run) return;
 
   if (!store.useStreamSession) {
     const runId = store.run.id;
-    store._setPhase("completed");
+    const phase = done.ok ? "completed" : done.code === -1 ? "stopped" : "failed";
+    store.error = phase === "failed" ? (done.error ?? "") : "";
+    store._setPhase(phase);
     api
       .getRun(runId)
       .then((r) => {
         // Guard: only apply if we're still on the same run
-        if (store.run?.id === runId) (store as unknown as { run: typeof r }).run = r;
+        if (store.run?.id === runId && store.phase === phase) store.run = r;
       })
       .catch((e) => dbgWarn("store", "getRun after pipe-exec done failed:", e));
   }

@@ -11,9 +11,9 @@ describe("getAgentFeatures", () => {
     expect(f.addDirAction).toBe(true);
   });
 
-  it("returns minimal features for codex", () => {
+  it("enables model-specific reasoning but not actor controls for codex", () => {
     const f = getAgentFeatures("codex");
-    expect(f.effortSelector).toBe(false);
+    expect(f.effortSelector).toBe(true);
     expect(f.planModeToggle).toBe(false);
     expect(f.permissionModeSwitch).toBe(false);
     expect(f.slashCommandMenu).toBe(false);

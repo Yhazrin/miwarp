@@ -2,9 +2,10 @@ import * as api from "$lib/api";
 import type { CliInfo, CliModelInfo, CliCommand } from "$lib/types";
 import { dbg, dbgWarn } from "$lib/utils/debug";
 
-let _infos: Record<string, CliInfo | null> = $state({});
-const _loadingAgents = new Set<string>();
-const _loadedAgents = new Set<string>();
+const _infos: Record<string, CliInfo | null> = $state({});
+const pending = new Map<string, Promise<CliInfo | null>>();
+const loadedAt = new Map<string, number>();
+const catalogTtl = 5 * 60 * 1000;
 
 function normalizeAgent(agent?: string): string {
   return agent?.trim() || "claude";
@@ -27,23 +28,31 @@ export function getCliInfo_cached(agent?: string): CliInfo | null {
   return _infos[normalizeAgent(agent)] ?? null;
 }
 
-export async function loadCliInfo(force = false, agent?: string): Promise<CliInfo | null> {
+export function loadCliInfo(force = false, agent?: string): Promise<CliInfo | null> {
   const key = normalizeAgent(agent);
-  if (_loadedAgents.has(key) && !force) return _infos[key] ?? null;
-  if (_loadingAgents.has(key)) return _infos[key] ?? null; // dedupe concurrent calls
-  _loadingAgents.add(key);
-  try {
-    dbg("cli-info", "loading", { agent: key, force });
-    const info = await api.getCliInfo(force, key);
-    _infos = { ..._infos, [key]: info };
-    _loadedAgents.add(key);
-    dbg("cli-info", "loaded", { agent: key, models: info.models.length });
-  } catch (e) {
-    dbgWarn("cli-info", "failed to load", { agent: key, error: e });
-  } finally {
-    _loadingAgents.delete(key);
+  const request = pending.get(key);
+  if (request) return request;
+  const last = loadedAt.get(key);
+  if (!force && last != null && Date.now() - last < catalogTtl) {
+    return Promise.resolve(_infos[key] ?? null);
   }
-  return _infos[key] ?? null;
+  const loading = api
+    .getCliInfo(force, key)
+    .then((info) => {
+      // A failed Codex probe returns the empty runtime fallback. Keep a working
+      // menu visible and allow the next request to retry.
+      if (key === "codex" && !info.models.length) return null;
+      _infos[key] = info;
+      loadedAt.set(key, Date.now());
+      return info;
+    })
+    .catch((error) => {
+      dbgWarn("cli-info", "failed to load", { agent: key, error });
+      return null;
+    })
+    .finally(() => pending.delete(key));
+  pending.set(key, loading);
+  return loading;
 }
 
 // ── CLI Version Info ──

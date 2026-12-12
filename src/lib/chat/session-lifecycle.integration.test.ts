@@ -95,6 +95,61 @@ describe("SessionStore async lifecycle (failure injection)", () => {
     warnSpy.mockRestore();
   });
 
+  it("keeps sends disabled until the event replay has finished", async () => {
+    vi.mocked(api.getRun).mockResolvedValue(makeRun("loading", { status: "idle" }));
+    const events = deferred<BusEvent[]>();
+    vi.mocked(api.getBusEvents).mockReturnValue(events.promise);
+    const store = new SessionStore();
+    const loading = store.loadRun("loading");
+    await vi.waitFor(() => expect(api.getBusEvents).toHaveBeenCalled());
+    expect(store.isLoading).toBe(true);
+    expect(store.canSend).toBe(false);
+    await expect(store.sendMessage("too soon", [])).rejects.toThrow("still loading");
+    expect(api.sendSessionMessage).not.toHaveBeenCalled();
+    events.resolve([]);
+    await loading;
+    expect(store.isLoading).toBe(false);
+    store.unmountGuards();
+  });
+
+  it("reuses a loaded timeline when resuming and removes failed optimistic messages", async () => {
+    const run = makeRun("cached");
+    vi.mocked(api.getRun).mockResolvedValue(run);
+    const store = new SessionStore();
+    await store.loadRun(run.id);
+    const timelineBefore = [...store.timeline];
+    vi.mocked(api.getBusEvents).mockClear();
+    vi.mocked(api.startSession).mockRejectedValueOnce(new Error("CLI unavailable"));
+    await expect(store.resumeSession(run.id, "resume", "retry me")).resolves.toBeNull();
+    expect(api.getBusEvents).not.toHaveBeenCalled();
+    expect(store.timeline).toEqual(timelineBefore);
+    expect(store.error).toContain("CLI unavailable");
+    store.unmountGuards();
+  });
+
+  it("does not apply a late send failure to another run", async () => {
+    const store = new SessionStore();
+    store.run = makeRun("old", { status: "idle" });
+    store.phase = "idle";
+    let reject!: (error: Error) => void;
+    vi.mocked(api.sendSessionMessage).mockReturnValueOnce(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    const sending = store.sendMessage("hello", []);
+    const failure = expect(sending).rejects.toThrow("not found");
+    vi.mocked(api.getRun).mockResolvedValue(makeRun("new"));
+    await store.loadRun("new");
+    const phase = store.phase;
+    reject(new Error("Session not found"));
+    await failure;
+    expect(store.run?.id).toBe("new");
+    expect(store.error).toBe("");
+    expect(store.phase).toBe(phase);
+    store.unmountGuards();
+  });
+
   it("loadRun: later load wins when first getRun completes late (后发先至)", async () => {
     const runA = makeRun("run-a", { status: "completed" });
     const runB = makeRun("run-b", { status: "completed" });

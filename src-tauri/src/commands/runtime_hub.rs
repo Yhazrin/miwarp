@@ -25,59 +25,71 @@ pub struct RuntimeConfigWatchPayload {
     pub event: ConfigWatchEvent,
 }
 
+async fn on_worker<T: Send + 'static>(
+    state: &RuntimeControlPlaneState,
+    op: impl FnOnce(&RuntimeControlPlane) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let plane = state.0.clone();
+    tokio::task::spawn_blocking(move || op(&plane))
+        .await
+        .map_err(|e| format!("runtime task failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn runtime_hub_list(
     state: State<'_, RuntimeControlPlaneState>,
     force: Option<bool>,
 ) -> Result<RuntimeControlPlaneList, String> {
-    let control_plane = state.0.clone();
-    let force = force.unwrap_or(false);
-    tokio::task::spawn_blocking(move || control_plane.list(force))
-        .await
-        .map_err(|e| format!("runtime list task failed: {e}"))
+    on_worker(&state, move |plane| Ok(plane.list(force.unwrap_or(false)))).await
 }
 
 #[tauri::command]
-pub fn runtime_hub_health(
+pub async fn runtime_hub_health(
     state: State<'_, RuntimeControlPlaneState>,
     runtime_id: String,
     force: Option<bool>,
 ) -> Result<RuntimeHubHealthResponse, String> {
-    state.0.health(&runtime_id, force.unwrap_or(false))
+    on_worker(&state, move |plane| {
+        plane.health(&runtime_id, force.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn runtime_hub_diagnose(
+pub async fn runtime_hub_diagnose(
     state: State<'_, RuntimeControlPlaneState>,
     runtime_id: String,
 ) -> Result<RuntimeHubDiagnoseResponse, String> {
-    state.0.diagnose(&runtime_id)
+    on_worker(&state, move |plane| plane.diagnose(&runtime_id)).await
 }
 
 #[tauri::command]
-pub fn runtime_hub_set_default(
+pub async fn runtime_hub_set_default(
     state: State<'_, RuntimeControlPlaneState>,
     runtime_id: String,
 ) -> Result<String, String> {
-    state.0.set_default(&runtime_id)
+    on_worker(&state, move |plane| plane.set_default(&runtime_id)).await
 }
 
 #[tauri::command]
-pub fn runtime_hub_preview_config(
+pub async fn runtime_hub_preview_config(
     state: State<'_, RuntimeControlPlaneState>,
     runtime_id: String,
     patch: Value,
 ) -> Result<ConfigTransactionPreview, String> {
-    state.0.preview_config(&runtime_id, patch)
+    on_worker(&state, move |plane| {
+        plane.preview_config(&runtime_id, patch)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn runtime_hub_apply_config(
+pub async fn runtime_hub_apply_config(
     state: State<'_, RuntimeControlPlaneState>,
     runtime_id: String,
     patch: Value,
 ) -> Result<ConfigTransactionResult, String> {
-    state.0.apply_config(&runtime_id, patch)
+    on_worker(&state, move |plane| plane.apply_config(&runtime_id, patch)).await
 }
 
 #[tauri::command]

@@ -9,6 +9,17 @@ pub fn build_agent_command(
     print: bool,
     conversation_id: Option<&str>,
 ) -> Result<(String, Vec<String>), String> {
+    build_pipe_command(agent, prompt, settings, print, conversation_id, &[])
+}
+
+pub fn build_pipe_command(
+    agent: &str,
+    prompt: &str,
+    settings: &AdapterSettings,
+    print: bool,
+    conversation_id: Option<&str>,
+    images: &[&str],
+) -> Result<(String, Vec<String>), String> {
     log::debug!(
         "[spawn] build_agent_command: agent={}, print={}, model={:?}, perm={:?}, allowed={}, disallowed={}",
         agent, print, settings.model, settings.permission_mode, settings.allowed_tools.len(), settings.disallowed_tools.len()
@@ -25,7 +36,6 @@ pub fn build_agent_command(
             if !prompt.is_empty() {
                 args.push(prompt.to_string());
             }
-            log::debug!("[spawn] claude command: claude {}", args.join(" "));
             Ok(("claude".to_string(), args))
         }
         "mimo" | "mimocode" => {
@@ -57,26 +67,38 @@ pub fn build_agent_command(
 
             let binary =
                 crate::agent::runtime::RuntimeConfig::resolve_binary(&AgentRuntimeKind::MiMoCode);
-            log::debug!("[spawn] mimo command: {} {}", binary, args.join(" "));
             Ok((binary, args))
         }
         "codex" => {
-            let mut args: Vec<String> = vec![
-                "exec".to_string(),
-                "--json".to_string(),
-                "--skip-git-repo-check".to_string(),
-            ];
-            if let Some(ref m) = settings.model {
-                if !m.is_empty() {
-                    args.push("--model".to_string());
-                    args.push(m.to_string());
-                }
+            let resume =
+                conversation_id.filter(|id| !id.is_empty() && !settings.no_session_persistence);
+            let mut args = vec!["exec".to_string()];
+            if resume.is_some() {
+                args.push("resume".into());
             }
-            if !prompt.is_empty() {
-                args.push(prompt.to_string());
+            args.extend(["--json".into(), "--skip-git-repo-check".into()]);
+            if settings.no_session_persistence {
+                args.push("--ephemeral".into());
             }
-            log::debug!("[spawn] codex command: codex {}", args.join(" "));
-            Ok(("codex".to_string(), args))
+            if let Some(model) = settings.model.as_ref().filter(|m| !m.is_empty()) {
+                args.extend(["--model".into(), model.clone()]);
+            }
+            if let Some(effort) = settings.effort.as_ref().filter(|v| !v.is_empty()) {
+                args.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort={}", serde_json::json!(effort)),
+                ]);
+            }
+            for path in images {
+                args.extend(["--image".into(), (*path).to_owned()]);
+            }
+            // End option parsing before user-controlled text or thread names.
+            args.push("--".into());
+            if let Some(id) = resume {
+                args.push(id.to_owned());
+            }
+            args.push(prompt.to_owned());
+            Ok(("codex".into(), args))
         }
         "opencode" => {
             let mut args: Vec<String> = vec![
@@ -103,7 +125,6 @@ pub fn build_agent_command(
             if !prompt.is_empty() {
                 args.push(prompt.to_string());
             }
-            log::debug!("[spawn] opencode command: opencode {}", args.join(" "));
             Ok(("opencode".to_string(), args))
         }
         _ => Err(format!(
@@ -191,6 +212,51 @@ pub fn build_session_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_resume_uses_explicit_thread_and_per_invocation_options() {
+        let mut settings = AdapterSettings {
+            model: Some("model-x".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let (_, args) = build_pipe_command(
+            "codex",
+            "--help",
+            &settings,
+            true,
+            Some("thread-1"),
+            &["a b.png", "2.jpg"],
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "exec",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                "--model",
+                "model-x",
+                "-c",
+                r#"model_reasoning_effort="high""#,
+                "--image",
+                "a b.png",
+                "--image",
+                "2.jpg",
+                "--",
+                "thread-1",
+                "--help"
+            ]
+        );
+        settings.no_session_persistence = true;
+        let (_, args) =
+            build_agent_command("codex", "new", &settings, true, Some("thread-1")).unwrap();
+        assert!(args.iter().any(|s| s == "--ephemeral"));
+        assert!(!args
+            .iter()
+            .any(|s| matches!(s.as_str(), "resume" | "thread-1")));
+    }
 
     #[test]
     fn opencode_new_turn_builds_json_command() {

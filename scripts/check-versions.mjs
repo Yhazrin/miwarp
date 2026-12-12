@@ -72,7 +72,7 @@ expectEqual(
   "iOS project.yml MARKETING_VERSION",
   capture(
     "apps/ios/MiWarpMobile/project.yml",
-    /^\s*MARKETING_VERSION: "([^"]*)"$/m,
+    /^[ \t]*MARKETING_VERSION: "([^"]*)"$/m,
     "iOS project.yml MARKETING_VERSION",
   ),
   expected,
@@ -81,7 +81,7 @@ expectEqual(
   "iOS project.yml CURRENT_PROJECT_VERSION",
   capture(
     "apps/ios/MiWarpMobile/project.yml",
-    /^\s*CURRENT_PROJECT_VERSION: "([^"]*)"$/m,
+    /^[ \t]*CURRENT_PROJECT_VERSION: "([^"]*)"$/m,
     "iOS project.yml CURRENT_PROJECT_VERSION",
   ),
   expectedBuild,
@@ -139,12 +139,12 @@ for (const plistPath of [
 const androidPath = "apps/android/MiWarpMobile/app/build.gradle.kts";
 expectEqual(
   "Android versionName",
-  capture(androidPath, /^\s*versionName = "([^"]*)"$/m, "Android versionName"),
+  capture(androidPath, /^[ \t]*versionName = "([^"]*)"$/m, "Android versionName"),
   expected,
 );
 expectEqual(
   "Android versionCode",
-  capture(androidPath, /^\s*versionCode = (\d+)$/m, "Android versionCode"),
+  capture(androidPath, /^[ \t]*versionCode = (\d+)$/m, "Android versionCode"),
   expectedBuild,
 );
 

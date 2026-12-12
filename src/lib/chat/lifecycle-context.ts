@@ -72,7 +72,7 @@ export interface LifecycleHandlerContext {
   getPermModeLabel: (mode: string) => string;
 
   // ── CLI info & model contamination ──
-  loadCliInfo: () => Promise<unknown>;
+  loadCliInfo: (force?: boolean, agent?: string) => Promise<unknown>;
   getCliCurrentModel: () => string | undefined;
   loadCliVersionInfo: () => void;
   isContaminatedDefaultModel: (dm: string) => boolean | null;

@@ -76,4 +76,19 @@ describe("runs-list-cache", () => {
     const out = await readRunsListCache();
     expect(out.map((r) => r.id)).toEqual(["a"]);
   });
+
+  it("applies deletion markers and keeps only the newest 500 runs on incremental sync", async () => {
+    const runs = Array.from({ length: 502 }, (_, i) =>
+      run(String(i), new Date(i * 1000).toISOString()),
+    );
+    await writeRunsListCache([runs[501]]);
+    await mergeRunsIntoCache([
+      ...runs.slice(0, 501).reverse(),
+      { ...runs[501], deleted_at: "2026-12-12" },
+    ]);
+    const out = await readRunsListCache();
+    expect(out).toHaveLength(500);
+    expect(out[0].id).toBe("500");
+    expect(out[499].id).toBe("1");
+  });
 });

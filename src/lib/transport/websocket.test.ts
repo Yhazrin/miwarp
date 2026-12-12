@@ -272,6 +272,66 @@ describe("WsTransport", () => {
     expect(await p2).toBe("world");
   });
 
+  it("settles all concurrent handshake waiters when disposed", async () => {
+    const waiters = [t.transport.invoke("first"), t.transport.invoke("second")];
+    expect(t.allWs).toHaveLength(1);
+    t.transport.dispose();
+    for (const pending of waiters)
+      await expect(pending).rejects.toMatchObject({ code: "DISPOSED" });
+    t.ft.advanceBy(60_000);
+    expect(t.allWs).toHaveLength(1);
+  });
+
+  it("a new request can reconnect before the backoff without being rejected by the old timer", async () => {
+    await boot(t);
+    t.ws.simulateClose(1006);
+    const p = t.transport.invoke("list_runs");
+    t.ws.simulateOpen();
+    await flush();
+    const { id } = t.ws.lastSentParsed();
+    t.ft.advanceBy(1001);
+    t.ws.simulateMessage(JSON.stringify({ id, result: "ok" }));
+    await expect(p).resolves.toBe("ok");
+    expect(t.allWs).toHaveLength(2);
+  });
+
+  it("does not combine partial messages across connections", async () => {
+    await boot(t);
+    const listener = vi.fn();
+    await t.transport.listen("bus-event", listener);
+    t.ws.simulateMessage(JSON.stringify({ type: "chunk_begin", msg_id: "x", total: 2 }));
+    t.ws.simulateMessage(
+      JSON.stringify({ type: "chunk", msg_id: "x", idx: 0, data: '{"event":"bus-event",' }),
+    );
+    t.ws.simulateClose(1006);
+    t.ft.advanceBy(1001);
+    t.ws.simulateOpen();
+    t.ws.simulateMessage(
+      JSON.stringify({ type: "chunk", msg_id: "x", idx: 1, data: '"payload":"stale"}' }),
+    );
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("an expired live session stops reconnecting and rejects its pending RPCs", async () => {
+    await boot(t);
+    const pending = t.transport.invoke("get_run");
+    await flush();
+    t.ws.simulateClose(4401, "session_expired");
+    await expect(pending).rejects.toMatchObject({ code: "AUTH_FAILURE" });
+    expect(t.transport.connectionState).toBe(ConnectionState.AuthFailed);
+    t.ft.advanceBy(30_000);
+    expect(t.allWs).toHaveLength(1);
+  });
+
+  it("cleans up an RPC when sending fails synchronously", async () => {
+    await boot(t);
+    vi.spyOn(t.ws, "send").mockImplementationOnce(() => {
+      throw new Error("write failed");
+    });
+    await expect(t.transport.invoke("get_run")).rejects.toThrow("write failed");
+    t.ft.advanceBy(31_000);
+  });
+
   // --- Auth failure ---
 
   it("auth failure (4401) transitions to auth_failed, stops reconnecting", async () => {

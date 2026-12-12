@@ -70,26 +70,18 @@ export async function listRunsLite(): Promise<TaskRun[]> {
   }
 }
 
-export async function listRunsSince(since: string): Promise<TaskRun[]> {
+/** null requests a full replacement. A complete list is never a delta:
+ * merging it would keep hard-deleted runs in memory and on disk. */
+export async function listRunsSince(since: string): Promise<TaskRun[] | null> {
   const { supportsCommand, warnListRunsSinceUnsupportedOnce } =
     await import("$lib/backend-capabilities.svelte");
-  if (!supportsCommand("list_runs_since")) {
-    return listRuns();
-  }
-
-  dbg("api", "listRunsSince", since);
+  if (!supportsCommand("list_runs_since")) return null;
   try {
-    const runs = await invoke<TaskRun[]>(CMD.list_runs_since, { since });
-    dbg("api", "listRunsSince →", runs.length);
-    return runs;
-  } catch (e) {
-    const msg = String(e);
-    if (msg.includes("unknown method")) {
-      warnListRunsSinceUnsupportedOnce();
-    } else {
-      dbgWarn("api", "listRunsSince failed, falling back to full list", e);
-    }
-    return listRuns();
+    return await invoke<TaskRun[]>(CMD.list_runs_since, { since });
+  } catch (error) {
+    if (!String(error).includes("unknown method")) throw error;
+    warnListRunsSinceUnsupportedOnce();
+    return null;
   }
 }
 

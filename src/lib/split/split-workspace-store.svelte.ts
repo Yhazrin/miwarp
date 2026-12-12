@@ -210,17 +210,10 @@ export class SplitWorkspaceStore {
       cachedSnapshot: null,
     };
     this.panes = [...this.panes, pane];
-    if (pane.runtimeState === "active") {
-      for (const existing of this.panes) {
-        if (existing.paneId !== pane.paneId) {
-          existing.runtimeState = "inactive";
-        }
-      }
-      this.activePaneId = pane.paneId;
-    }
+    if (pane.runtimeState === "active") this.setActive(pane.paneId);
     // Keep layoutMode consistent with pane count (caller may still override).
     this.layoutMode = this._inferLayoutMode();
-    return pane;
+    return this.panes[this.panes.length - 1];
   }
 
   /**
@@ -245,6 +238,7 @@ export class SplitWorkspaceStore {
         for (const p of this.panes) {
           p.runtimeState = p.paneId === next.paneId ? "active" : "inactive";
         }
+        next.loadGeneration++;
         this.activePaneId = next.paneId;
       } else {
         this.exit();
@@ -273,6 +267,7 @@ export class SplitWorkspaceStore {
       // Invalidate any future stale writes for the leaving pane.
       prev.loadGeneration++;
     }
+    target.loadGeneration++;
     target.runtimeState = "active";
     this.activePaneId = paneId;
     // Store-wide gen bump — any in-flight adapter call that captured the

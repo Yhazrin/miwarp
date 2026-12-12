@@ -32,7 +32,7 @@ use miwarp_desktop_lib::agent::stream::new_process_map;
 use miwarp_desktop_lib::agent::stream::stop_process;
 use miwarp_desktop_lib::run_core::JOURNAL_DEDUPE_UNAVAILABLE_PREFIX;
 use miwarp_desktop_lib::storage::run_journal::{
-    get_or_init, is_message_accepted, record_accepted_message,
+    get_or_init, is_message_accepted, record_dispatched, record_prepared,
 };
 use miwarp_desktop_lib::storage::runs::{create_run, get_run};
 use miwarp_desktop_lib::storage::settings;
@@ -51,7 +51,7 @@ fn ensure_user_settings_initialized() {
 }
 
 #[test]
-fn record_accepted_message_then_is_message_accepted_returns_true() {
+fn dispatched_message_is_accepted() {
     ensure_user_settings_initialized();
     let run_id = unique_run_id("dedupe-accept");
     create_run(
@@ -75,8 +75,8 @@ fn record_accepted_message_then_is_message_accepted_returns_true() {
     get_or_init(&run_id).expect("get_or_init must succeed for dedupe test");
 
     let cid = "cid-test-001";
-    record_accepted_message(&run_id, cid, Some("hello world"))
-        .expect("first record_accepted_message must succeed");
+    record_prepared(&run_id, cid, Some("hello world")).expect("prepare");
+    record_dispatched(&run_id, cid).expect("dispatch");
 
     let accepted =
         is_message_accepted(&run_id, cid).expect("is_message_accepted must succeed after record");
@@ -114,7 +114,9 @@ fn is_message_accepted_returns_false_for_unknown_id() {
 }
 
 #[test]
+#[allow(deprecated)] // Keep the original compatibility contract under test.
 fn record_accepted_message_is_idempotent() {
+    use miwarp_desktop_lib::storage::run_journal::record_accepted_message;
     ensure_user_settings_initialized();
     let run_id = unique_run_id("dedupe-idem");
     create_run(
@@ -234,8 +236,8 @@ fn run_metadata_round_trips_after_dedupe() {
 
     get_or_init(&run_id).expect("get_or_init must succeed for round-trip test");
 
-    record_accepted_message(&run_id, "cid-roundtrip-001", Some("preview"))
-        .expect("record_accepted_message must succeed");
+    record_prepared(&run_id, "cid-roundtrip-001", Some("preview")).expect("prepare");
+    record_dispatched(&run_id, "cid-roundtrip-001").expect("dispatch");
 
     let meta = get_run(&run_id).expect("get_run must resolve after dedupe write");
     assert_eq!(meta.id, run_id, "run id must round-trip");

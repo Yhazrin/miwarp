@@ -1,3 +1,4 @@
+mod codex;
 use crate::agent::claude_stream::{augmented_path, resolve_claude_path};
 use crate::models::{
     now_iso, AgentRuntimeKind, CliAccount, CliCommand, CliInfo, CliInfoError, CliModelInfo,
@@ -61,7 +62,8 @@ pub async fn get_cli_info(
     let cli_info = match runtime_kind {
         AgentRuntimeKind::ClaudeCode => get_claude_cli_info().await?,
         AgentRuntimeKind::Cursor => fallback_cli_info_for(&runtime_kind),
-        AgentRuntimeKind::MiMoCode | AgentRuntimeKind::Codex | AgentRuntimeKind::OpenCode => {
+        AgentRuntimeKind::Codex => codex::get_info().await?,
+        AgentRuntimeKind::MiMoCode | AgentRuntimeKind::OpenCode => {
             fallback_cli_info_for(&runtime_kind)
         }
     };
@@ -348,6 +350,7 @@ fn fallback_claude_cli_info() -> CliInfo {
                     "high".into(),
                     "max".into(),
                 ]),
+                default_effort: None,
                 supports_adaptive_thinking: Some(true),
             },
             CliModelInfo {
@@ -362,6 +365,7 @@ fn fallback_claude_cli_info() -> CliInfo {
                     "xhigh".into(),
                     "max".into(),
                 ]),
+                default_effort: None,
                 supports_adaptive_thinking: Some(true),
             },
             CliModelInfo {
@@ -370,6 +374,7 @@ fn fallback_claude_cli_info() -> CliInfo {
                 description: "Haiku 4.5".to_string(),
                 supports_effort: Some(false),
                 supported_effort_levels: None,
+                default_effort: None,
                 supports_adaptive_thinking: Some(false),
             },
         ],
@@ -396,6 +401,7 @@ fn fallback_minimal_cli_info(
                 description: model_description.to_string(),
                 supports_effort: Some(false),
                 supported_effort_levels: None,
+                default_effort: None,
                 supports_adaptive_thinking: Some(false),
             }]
         })

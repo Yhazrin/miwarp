@@ -1,9 +1,6 @@
 <script lang="ts">
-  // Use centralized hljs init: registers all supported languages on module load.
-  // (Side-effect import via "$lib/utils/markdown" was unreliable across module
-  // evaluation orders — getLanguage("rust") returned null at runtime, falling back
-  // to highlightAuto and 10x slowdown for .rs files.)
-  import { hljs } from "$lib/utils/hljs-init";
+  import { onMount } from "svelte";
+  import { dbgWarn } from "$lib/utils/debug";
   import "highlight.js/styles/github-dark.min.css";
   import { getExtension } from "$lib/utils/preview-ext";
   import { perfMark } from "$lib/utils/perf";
@@ -61,36 +58,40 @@
     return map[ext];
   }
 
-  function escapeHtml(s: string): string {
-    return s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c] ?? c);
-  }
+  // Plain text paints immediately. Loading the grammar registry must not
+  // delay an empty explorer, a file switch, or the first readable frame.
+  let highlighter = $state.raw<typeof import("$lib/utils/hljs-init").hljs>();
+  onMount(() => {
+    void import("$lib/utils/hljs-init")
+      .then(({ hljs }) => (highlighter = hljs))
+      .catch((error) => dbgWarn("preview", "highlighter unavailable", error));
+  });
 
   let highlighted = $derived.by(() => {
-    if (!content) return "";
+    const hljs = highlighter;
+    if (!content || !hljs) return null;
+    const lang = langForPath(filePath);
+    // Never run every grammar on a large log or generated file.
+    if (!lang && content.length > 32 * 1024) return null;
     return perfMark(
       "hljs-highlight",
       () => {
-        const lang = langForPath(filePath);
         try {
-          if (lang && hljs.getLanguage(lang)) {
-            return hljs.highlight(content, { language: lang }).value;
-          }
-          // Fallback: let hljs auto-detect language. Slower than direct highlight but
-          // produces reasonable output for unmapped extensions.
-          return hljs.highlightAuto(content).value;
+          return lang && hljs.getLanguage(lang)
+            ? hljs.highlight(content, { language: lang }).value
+            : hljs.highlightAuto(content).value;
         } catch {
-          // hljs failure: return escaped plain text so we never crash on bad content.
-          return escapeHtml(content);
+          return null;
         }
       },
-      { chars: content.length, lang: langForPath(filePath) ?? "auto" },
+      { chars: content.length, lang: lang ?? "auto" },
     );
   });
 </script>
 
 <pre
   class="hljs h-full overflow-auto m-0 p-3 text-xs font-mono leading-relaxed whitespace-pre {className}"><code
-    >{@html highlighted}</code
+    >{#if highlighted === null}{content}{:else}{@html highlighted}{/if}</code
   ></pre>
 
 <style>

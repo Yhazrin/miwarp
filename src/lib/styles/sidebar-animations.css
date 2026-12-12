@@ -22,7 +22,7 @@
   min-width: 0;
   height: 100%;
   overflow: hidden;
-  border-right: 1px solid hsla(var(--miwarp-glass-border), 0.1);
+  border-right: 1px solid hsl(var(--miwarp-glass-border) / 0.1);
 }
 /* Inner content fades out on collapse so text doesn't get squeezed */
 .sidebar-inner {

@@ -220,6 +220,8 @@
 
   $effect(() => {
     const coordinator = sendCoordinator;
+    const runId = run?.id;
+    sendStatusEvent = null;
     sendStatusUnsub?.();
     sendStatusUnsub = null;
     if (!coordinator) {
@@ -227,7 +229,7 @@
       return;
     }
     sendStatusUnsub = coordinator.subscribe((event) => {
-      sendStatusEvent = event;
+      if (event.runId === runId) sendStatusEvent = event;
     });
     return () => {
       sendStatusUnsub?.();
@@ -265,11 +267,7 @@
       sendDismissTimer = undefined;
       return;
     }
-    if (incoming === sendStatusLocal) {
-      // Same object identity → just reset the timer (state may have advanced
-      // within the same record, e.g. queued → failed).
-      clearTimeout(sendDismissTimer);
-    }
+    clearTimeout(sendDismissTimer);
     sendStatusLocal = incoming;
     sendDismissTimer = setTimeout(() => {
       sendStatusLocal = null;
@@ -299,7 +297,6 @@
 
   $effect(() => {
     const incoming = permissionStatus;
-    if (incoming === permissionStatusLocal) return;
     clearTimeout(permissionDismissTimer);
     permissionDismissTimer = undefined;
     permissionStatusLocal = incoming ?? null;
@@ -330,7 +327,6 @@
 
   $effect(() => {
     const incoming = toastNotification;
-    if (incoming === toastLocal) return;
     clearTimeout(toastDismissTimer);
     toastDismissTimer = undefined;
     toastLocal = incoming ?? null;
@@ -363,16 +359,14 @@
     morphShellClass,
     morphShellLabel,
     processMorphTransition,
-    type MorphFlash,
     type MorphShell,
     type StatusOverlayMode,
   } from "$lib/chat/session-island-morph";
 
-  const morph = createMorphState();
-  let morphFlash = $state<MorphFlash>("none");
+  const morph = $state(createMorphState());
 
   /** Resolved visual shell: transient flash wins over persistent waiting. */
-  let morphShell = $derived.by((): MorphShell => resolveMorphShell(morphFlash, taskWaiting));
+  let morphShell = $derived.by((): MorphShell => resolveMorphShell(morph.morphFlash, taskWaiting));
 
   /** Send failures / in-flight submits take priority over session morph flashes. */
   let statusOverlayMode = $derived.by((): StatusOverlayMode => {
@@ -402,8 +396,10 @@
   }
 
   $effect(() => {
-    processMorphTransition(morph, run?.id ?? null, taskRunning, sessionPhase);
-    morphFlash = morph.morphFlash;
+    const runId = run?.id ?? null;
+    const active = taskRunning;
+    const phase = sessionPhase;
+    untrack(() => processMorphTransition(morph, runId, active, phase));
   });
 
   // ── Compact indicator (context bar only — does NOT expand tier 2) ──
@@ -469,6 +465,10 @@
   // ── Model / process visibility menus (Bits UI) ──
   let models = $derived(platformModels.length > 0 ? platformModels : getCliModels(agent));
   let modelMenuOpen = $state(false);
+  const isCodex = $derived(agent === "codex");
+  async function refreshCatalog() {
+    return !!(await loadCliInfo(true, agent));
+  }
   let pvMenuOpen = $state(false);
 
   function processVisibilityLabel(mode: ProcessVisibility): string {
@@ -675,7 +675,7 @@
   // Find model info: exact match first, then fuzzy (model ID contains alias)
   let currentModelInfo = $derived.by(() => {
     const exact = models.find((m) => m.value === model);
-    if (exact) return exact;
+    if (exact || isCodex) return exact;
     return models.find((m) => model.includes(m.value) && m.value !== "default");
   });
   // Effort: always collect levels from any model that supports them (for always-visible UI)
@@ -685,7 +685,9 @@
     );
     return supporting?.supportedEffortLevels ?? [];
   });
-  let effortLevels = $derived(currentModelInfo?.supportedEffortLevels ?? anyModelEffortLevels);
+  let effortLevels = $derived(
+    currentModelInfo?.supportedEffortLevels ?? (isCodex ? [] : anyModelEffortLevels),
+  );
   let effortDisabled = $derived(currentModelInfo?.supportsEffort !== true);
 
   let runtimeLabel = $derived.by(() => {
@@ -699,6 +701,7 @@
   // Claude CLI catalog puts the resolved model id in `description` for route aliases.
   const CLAUDE_MODEL_ALIASES = new Set(["default", "opus", "haiku"]);
   let modelPill = $derived.by(() => {
+    if (isCodex && !model) return { primary: t("modelPicker_cliDefault"), secondary: null };
     const all = [...(platformModels ?? []), ...getCliModels(agent)];
     const found = all.find((m) => m.value === model);
 
@@ -1188,7 +1191,7 @@
           </span>
         {/if}
 
-        {#if model}
+        {#if model || isCodex}
           {#if (run && onRename) || runtimeLabel}
             <span class="session-island-tier2-divider" aria-hidden="true">|</span>
           {/if}
@@ -1203,6 +1206,7 @@
               {effortLevels}
               {effortDisabled}
               {currentModelInfo}
+              onRefresh={isCodex ? refreshCatalog : undefined}
               {onModelChange}
               {onEffortChange}
               onOpenChange={handleModelMenuOpenChange}

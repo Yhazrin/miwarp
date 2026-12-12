@@ -5,11 +5,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tempfile::TempDir;
 
-/// 每次 `extract_run_usage` 走真实路径 `~/.miwarp/...`，会污染用户 home。
-/// 测试里通过设置 `MIWARP_DATA_DIR` 之类不存在的机制成本太高，所以直接复用
-/// 真实模块的私有缓存 helper 验证 mtime 失效语义即可。
-/// 为不污染 home，这里只针对纯函数 / 私有 cache I/O 写测试，并通过
-/// `file_mtime_and_size` 触发 mtime 变化的实际写入。
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn unique_run_id() -> String {
@@ -417,4 +412,48 @@ fn write_bus_event_returns_err_on_unwritable_target() {
     );
 
     let _ = std::fs::remove_file(&run_dir);
+}
+
+#[test]
+fn recover_long_unicode_row_then_replay_legacy_and_structured_messages_once() {
+    use crate::models::RunEventType;
+    use serde_json::json;
+    let previous = json!({"seq":42,"payload":{"text":"中".repeat(5000)}});
+    let id = write_native_run_with_events("recover", &format!("{previous}\n{{\"seq\":4"));
+    let writer = EventWriter::new();
+    writer
+        .append_event(
+            &id,
+            RunEventType::User,
+            json!({"source":"ui_chat","text":"old"}),
+        )
+        .unwrap();
+    writer
+        .append_event(
+            &id,
+            RunEventType::Assistant,
+            json!({"source":"ui_chat","text":"new","on_bus":true}),
+        )
+        .unwrap();
+    let seq = writer
+        .write_bus_event_with_ts(
+            &id,
+            &BusEvent::RunState {
+                run_id: id.clone(),
+                state: "completed".into(),
+                exit_code: Some(0),
+                error: None,
+            },
+            "2026-12-12T00:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(seq, 45);
+    let replay = super::persist::list_bus_events(&id, None);
+    assert_eq!(replay.len(), 2);
+    assert_eq!(replay[0]["type"], "user_message");
+    assert_eq!(replay[0]["text"], "old");
+    assert_eq!(replay[1]["_seq"], 45);
+    assert_eq!(super::persist::list_bus_events(&id, Some(43)), replay[1..]);
+    drop(writer);
+    cleanup_run(&id);
 }

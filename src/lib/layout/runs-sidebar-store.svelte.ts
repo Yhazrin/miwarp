@@ -34,13 +34,14 @@ import {
   readRunsListCache,
   writeRunsListCache,
   mergeRunsIntoCache,
-  removeRunFromCache,
+  removeRunsFromCache,
 } from "$lib/utils/runs-list-cache";
 import { useIncrementalRunsSync } from "$lib/backend-capabilities.svelte";
 import { dbg, dbgWarn } from "$lib/utils/debug";
 import { DEEP_SEARCH_DEBOUNCE_MS, RUNS_POLL_INTERVAL_MS } from "$lib/utils/layout-timings";
 import { EVT_RUNS_CHANGED } from "$lib/utils/bus-events";
-import type { TaskRun, PromptFavorite, PromptSearchResult } from "$lib/types";
+import { getTransport } from "$lib/transport";
+import type { BusEvent, TaskRun, PromptFavorite, PromptSearchResult } from "$lib/types";
 
 /**
  * Singleton store for the layout's sidebar runs / favorites / search state.
@@ -86,16 +87,39 @@ export class RunsSidebarStore {
 
   // ── Lifecycle ──────────────────────────────────────────────────────
 
-  /** Guard: prevents concurrent / re-entrant loadRuns calls. */
-  private _loadRunsInFlight = false;
+  private _loading: Promise<void> | null = null;
+  private _refreshRequested = false;
+  private _mutation = 0;
 
-  /** Load runs. Cache-first on cold start; incremental after that. */
-  async loadRuns(): Promise<void> {
-    if (this._loadRunsInFlight) return;
-    this._loadRunsInFlight = true;
+  /** One scan at a time. A change during a scan requests a single trailing
+   * scan, and every caller waits for that result rather than stale data. */
+  loadRuns(): Promise<void> {
+    if (this._loading) {
+      this._refreshRequested = true;
+      return this._loading;
+    }
+    this._loading = this._drainRequests();
+    return this._loading;
+  }
+
+  private async _drainRequests(): Promise<void> {
+    try {
+      do {
+        this._refreshRequested = false;
+        await this._syncRuns();
+      } while (this._refreshRequested);
+    } finally {
+      this._loading = null;
+      this._signalRunsReadyOnce();
+    }
+  }
+
+  private async _syncRuns(): Promise<void> {
+    const generation = this._mutation;
     if (!this.runsLoadSucceededOnce) {
       try {
         const cached = await readRunsListCache();
+        if (generation !== this._mutation) return;
         if (cached.length > 0) {
           this.runs = cached;
           dbg("layout", "loadRuns: cache-first hit", { count: cached.length });
@@ -105,39 +129,31 @@ export class RunsSidebarStore {
       }
     }
     try {
-      if (this._lastRunsSync && this.runsLoadSucceededOnce && useIncrementalRunsSync()) {
-        const changed = await listRunsSince(this._lastRunsSync);
-        if (changed.length > 0) {
-          const map = new Map(this.runs.map((r) => [r.id, r]));
-          for (const r of changed) {
-            if (r.deleted_at) {
-              map.delete(r.id);
-            } else {
-              map.set(r.id, r);
-            }
-          }
-          this.runs = [...map.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
-          void mergeRunsIntoCache(changed.filter((r) => !r.deleted_at));
-        }
-      } else {
-        // The sidebar only needs run metadata for its initial projection.
-        // Reading every events.jsonl just to derive previews blocks browser
-        // startup for seconds once a user has a large local history.
+      // Changes concurrent with this scan must be eligible for the next one.
+      const startedAt = new Date().toISOString();
+      const delta =
+        this._lastRunsSync && useIncrementalRunsSync()
+          ? await listRunsSince(this._lastRunsSync)
+          : null;
+      if (generation !== this._mutation) return;
+      if (delta === null) {
         const fresh = await listRunsLite();
+        if (generation !== this._mutation) return;
         this.runs = fresh;
         void writeRunsListCache(fresh);
+      } else if (delta.length > 0) {
+        const byId = new Map(this.runs.map((run) => [run.id, run]));
+        for (const run of delta) {
+          if (run.deleted_at) byId.delete(run.id);
+          else byId.set(run.id, run);
+        }
+        this.runs = [...byId.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+        void mergeRunsIntoCache(delta);
       }
-      this._lastRunsSync = new Date().toISOString();
+      this._lastRunsSync = startedAt;
       this.runsLoadSucceededOnce = true;
     } catch (e) {
-      console.warn("[loadRuns] IPC failed", e);
       dbgWarn("layout", "loadRuns failed", e);
-      // Defense-in-depth: signal readiness even on failure so consumers
-      // (e.g. /workbench awaiting resolveLayoutCachedRuns) don't hang
-      // forever waiting for runs that will never arrive.
-    } finally {
-      this._loadRunsInFlight = false;
-      this._signalRunsReadyOnce();
     }
   }
 
@@ -161,30 +177,19 @@ export class RunsSidebarStore {
   startBusEventRefresh(): () => void {
     if (typeof window === "undefined") return () => {};
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-    const handler = (ev: Event) => {
-      const detail = (ev as CustomEvent).detail;
-      // Only refresh on terminal states (completed, failed, stopped)
-      // or new runs (idle/running) — skip high-frequency events like
-      // message_delta, tool_start, etc.
-      const state = detail?.state;
-      if (
-        state === "completed" ||
-        state === "failed" ||
-        state === "stopped" ||
-        state === "idle" ||
-        state === "running"
-      ) {
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          void this.loadRuns();
-        }, 500);
-      }
-    };
-    // The transport emits "bus-event" as a CustomEvent on the window bus
-    window.addEventListener("bus-event", handler as EventListener);
+    const listener = getTransport()
+      .listen<BusEvent>("bus-event", (event) => {
+        if (event.type !== "run_state") return;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => void this.loadRuns(), 500);
+      })
+      .catch((error) => dbgWarn("layout", "run state listener failed", error));
     return () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      window.removeEventListener("bus-event", handler as EventListener);
+      clearTimeout(debounceTimer);
+      void listener.then((unlisten) => {
+        unlisten?.();
+        clearTimeout(debounceTimer);
+      });
     };
   }
 
@@ -208,7 +213,13 @@ export class RunsSidebarStore {
    * `doDeepSearch()` invocation.
    */
   onDeepQueryInput(): void {
-    if (this._debounceTimer) clearTimeout(this._debounceTimer);
+    clearTimeout(this._debounceTimer);
+    ++this.searchRequestId;
+    if (!this.runSearchQuery.trim()) {
+      this.searchResults = [];
+      this.searching = false;
+      return;
+    }
     this._debounceTimer = setTimeout(() => void this.doDeepSearch(), DEEP_SEARCH_DEBOUNCE_MS);
   }
 
@@ -217,6 +228,8 @@ export class RunsSidebarStore {
    * `searchRequestId`) are discarded — only the latest result wins.
    */
   async doDeepSearch(): Promise<void> {
+    clearTimeout(this._debounceTimer);
+    const reqId = ++this.searchRequestId;
     const q = this.runSearchQuery.trim();
     if (!q) {
       this.searchResults = [];
@@ -224,7 +237,6 @@ export class RunsSidebarStore {
       return;
     }
     this.searching = true;
-    const reqId = ++this.searchRequestId;
     try {
       const results = await searchPrompts(q);
       if (reqId !== this.searchRequestId) return;
@@ -241,30 +253,32 @@ export class RunsSidebarStore {
 
   // ── Mutations used by confirm flows ─────────────────────────────────
 
-  /** Soft-delete the given run IDs and refresh the local list. */
   async softDelete(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
-    try {
-      await softDeleteRuns(ids);
-      for (const id of ids) void removeRunFromCache(id);
-      this.runs = this.runs.filter((r) => !ids.includes(r.id));
-      this._notifyRunsChanged();
-    } catch (e) {
-      dbgWarn("layout", "softDelete failed", e);
-    }
+    return this._deleteRuns(ids, false);
   }
 
-  /** Hard-delete the given run IDs and refresh the local list. */
   async hardDelete(ids: string[]): Promise<void> {
-    if (ids.length === 0) return;
+    return this._deleteRuns(ids, true);
+  }
+
+  private async _deleteRuns(ids: string[], permanent: boolean): Promise<void> {
+    if (!ids.length) return;
     try {
-      await hardDeleteRuns(ids);
-      const idSet = new Set(ids);
-      this.runs = this.runs.filter((r) => !idSet.has(r.id));
-      for (const id of ids) void removeRunFromCache(id);
+      if (permanent) await hardDeleteRuns(ids);
+      else await softDeleteRuns(ids);
+      const removed = new Set(ids);
+      this._mutation++;
+      if (permanent) this._lastRunsSync = null;
+      this.runs = this.runs.filter((run) => !removed.has(run.id));
+      void removeRunsFromCache(ids);
       this._notifyRunsChanged();
-    } catch (e) {
-      dbgWarn("layout", "hardDelete failed", e);
+    } catch (error) {
+      dbgWarn("layout", "delete runs failed", error);
+      if (permanent) {
+        this._lastRunsSync = null;
+        this._mutation++;
+        await this.loadRuns();
+      }
     }
   }
 
@@ -274,8 +288,10 @@ export class RunsSidebarStore {
    * sidebar list coherent without a re-fetch.
    */
   applyFolderMoveLocally(ids: string[], folderId: string | null): void {
+    this._mutation++;
+    const moved = new Set(ids);
     this.runs = this.runs.map((r) =>
-      ids.includes(r.id) ? { ...r, folder_id: folderId ?? undefined } : r,
+      moved.has(r.id) ? { ...r, folder_id: folderId ?? undefined } : r,
     );
     this._notifyRunsChanged();
   }

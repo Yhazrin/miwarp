@@ -266,14 +266,16 @@ impl BroadcastEmitter {
                         );
                     }
                 }
-                let _ = self.app.emit("bus-event", event);
-                let payload = match serde_json::to_value(event) {
+                let mut payload = match serde_json::to_value(event) {
                     Ok(v) => v,
                     Err(e) => {
                         log::error!("[emitter] serialize bus-event failed: {}", e);
                         return;
                     }
                 };
+                // Live IPC and WS replay must expose the same cursor for deduplication.
+                payload["_seq"] = seq.into();
+                let _ = self.app.emit("bus-event", &payload);
                 self.broadcaster.send_a(BroadcastMsg {
                     event_name: "bus-event".to_string(),
                     payload,

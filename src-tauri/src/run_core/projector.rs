@@ -13,6 +13,51 @@ pub enum ProjectOutcome {
     Duplicate,
 }
 
+/// Keep this match exhaustive: a new wire event must choose whether it
+/// participates in the coarse journal before we open any snapshot files.
+pub(crate) fn needs_projection(event: &BusEvent) -> bool {
+    match event {
+        BusEvent::SessionInit { .. }
+        | BusEvent::RunState { .. }
+        | BusEvent::ToolStart { .. }
+        | BusEvent::ToolEnd { .. }
+        | BusEvent::PermissionPrompt { .. }
+        | BusEvent::PermissionDenied { .. }
+        | BusEvent::ControlCancelled { .. }
+        | BusEvent::SessionRecovering { .. }
+        | BusEvent::SessionRecovered { .. }
+        | BusEvent::SessionLifecycle { .. } => true,
+        BusEvent::FilesPersisted { .. }
+        | BusEvent::MessageDelta { .. }
+        | BusEvent::MessageComplete { .. }
+        | BusEvent::ThinkingDelta { .. }
+        | BusEvent::ToolInputDelta { .. }
+        | BusEvent::UserMessage { .. }
+        | BusEvent::UsageUpdate { .. }
+        | BusEvent::Raw { .. }
+        | BusEvent::CompactBoundary { .. }
+        | BusEvent::SystemStatus { .. }
+        | BusEvent::HookStarted { .. }
+        | BusEvent::HookProgress { .. }
+        | BusEvent::HookResponse { .. }
+        | BusEvent::TaskNotification { .. }
+        | BusEvent::ToolProgress { .. }
+        | BusEvent::ToolUseSummary { .. }
+        | BusEvent::AuthStatus { .. }
+        | BusEvent::HookCallback { .. }
+        | BusEvent::CommandOutput { .. }
+        | BusEvent::ElicitationPrompt { .. }
+        | BusEvent::RateLimitEvent { .. }
+        | BusEvent::RalphStarted { .. }
+        | BusEvent::RalphIteration { .. }
+        | BusEvent::RalphComplete { .. }
+        | BusEvent::ProtocolDesync { .. }
+        | BusEvent::AttentionChanged { .. }
+        | BusEvent::RuntimeHealthChanged { .. }
+        | BusEvent::GovernorBudgetExceeded { .. } => false,
+    }
+}
+
 pub fn plan_projection(
     snapshot: &RunJournalSnapshot,
     bus_seq: u64,
@@ -107,7 +152,6 @@ pub fn plan_projection(
                 approved: false,
             })
         }
-        BusEvent::FilesPersisted { .. } => None,
         BusEvent::SessionRecovering { .. } => stage_change(snapshot, RunStage::Waiting),
         BusEvent::SessionRecovered { ok, .. } => stage_change(
             snapshot,
@@ -124,33 +168,7 @@ pub fn plan_projection(
             "stopped" | "disposed" => stage_change(snapshot, RunStage::Stopped),
             _ => None,
         },
-        BusEvent::MessageDelta { .. }
-        | BusEvent::MessageComplete { .. }
-        | BusEvent::ThinkingDelta { .. }
-        | BusEvent::ToolInputDelta { .. }
-        | BusEvent::UserMessage { .. }
-        | BusEvent::UsageUpdate { .. }
-        | BusEvent::Raw { .. }
-        | BusEvent::CompactBoundary { .. }
-        | BusEvent::SystemStatus { .. }
-        | BusEvent::HookStarted { .. }
-        | BusEvent::HookProgress { .. }
-        | BusEvent::HookResponse { .. }
-        | BusEvent::TaskNotification { .. }
-        | BusEvent::ToolProgress { .. }
-        | BusEvent::ToolUseSummary { .. }
-        | BusEvent::AuthStatus { .. }
-        | BusEvent::HookCallback { .. }
-        | BusEvent::CommandOutput { .. }
-        | BusEvent::ElicitationPrompt { .. }
-        | BusEvent::RateLimitEvent { .. }
-        | BusEvent::RalphStarted { .. }
-        | BusEvent::RalphIteration { .. }
-        | BusEvent::RalphComplete { .. }
-        | BusEvent::ProtocolDesync { .. }
-        | BusEvent::AttentionChanged { .. }
-        | BusEvent::RuntimeHealthChanged { .. }
-        | BusEvent::GovernorBudgetExceeded { .. } => return Ok((ProjectOutcome::Ignored, None)),
+        _ => None,
     };
 
     let Some(kind) = kind else {

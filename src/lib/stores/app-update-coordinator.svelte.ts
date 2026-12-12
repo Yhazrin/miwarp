@@ -191,6 +191,7 @@ class AppUpdateCoordinator {
   /** Manual or silent check. Single-flight: concurrent calls share the same promise. */
   async checkForUpdate(opts?: { silent?: boolean }): Promise<AppUpdateState> {
     if (this._checkInFlight) return this._checkInFlight;
+    if (this.isBusy || this.phase === "ready_to_restart") return this._state;
 
     this._checkInFlight = this._doCheck(opts?.silent ?? false);
     try {

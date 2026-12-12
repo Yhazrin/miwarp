@@ -56,11 +56,10 @@ export const reduceUsageUpdate: Reducer = (ev, ctx, store) => {
   if (!shouldRecordTurnUsage) return;
 
   const timeline = ctx ? ctx.tl : store.timeline;
-  const fallbackIndex = timeline.filter((entry) => entry.kind === "user").length;
-  const turnIndex = e.turn_index ?? fallbackIndex;
+  const turnIndex =
+    e.turn_index ?? timeline.reduce((count, entry) => count + Number(entry.kind === "user"), 0);
   dbg("store", "usage_update turn_index", {
     backend: e.turn_index,
-    fallback: fallbackIndex,
     used: turnIndex,
   });
 

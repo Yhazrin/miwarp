@@ -6,30 +6,26 @@ use std::collections::HashMap;
 
 #[tauri::command]
 pub async fn search_runs(filters: RunSearchFilters) -> Result<RunSearchResponse, String> {
-    log::debug!("[history] search_runs: {:?}", filters);
+    tokio::task::spawn_blocking(move || {
+        let entries = run_index::build_or_update_index()?;
+        Ok(search_index(&entries, &filters))
+    })
+    .await
+    .map_err(|e| format!("Join error: {e}"))?
+}
 
-    let entries = tokio::task::spawn_blocking(run_index::build_or_update_index)
-        .await
-        .map_err(|e| format!("Join error: {}", e))??;
-
-    // Compute facets from ALL entries (before filtering)
-    let facets = compute_facets(&entries);
-
-    // Apply filters
-    let filtered = apply_filters(&entries, &filters);
-    let total_matching = filtered.len();
-
-    // Sort
-    let mut sorted = filtered;
-    sort_entries(&mut sorted, &filters);
-
-    // Paginate
-    let offset = filters.offset.unwrap_or(0);
-    let limit = filters.limit.unwrap_or(50);
-    let page: Vec<_> = sorted.into_iter().skip(offset).take(limit).collect();
-
-    // Convert to RunSearchResult
-    let results: Vec<RunSearchResult> = page.into_iter().map(entry_to_result).collect();
+fn search_index(entries: &[RunIndexEntry], filters: &RunSearchFilters) -> RunSearchResponse {
+    let facets = compute_facets(entries);
+    let mut sorted = apply_filters(entries, filters);
+    let total_matching = sorted.len();
+    sort_entries(&mut sorted, filters);
+    // Clone only the visible rows; file lists stay in the shared index.
+    let results: Vec<_> = sorted
+        .into_iter()
+        .skip(filters.offset.unwrap_or(0))
+        .take(filters.limit.unwrap_or(50))
+        .map(entry_to_result)
+        .collect();
 
     log::debug!(
         "[history] search_runs: total={}, matching={}, returned={}",
@@ -38,11 +34,11 @@ pub async fn search_runs(filters: RunSearchFilters) -> Result<RunSearchResponse,
         results.len()
     );
 
-    Ok(RunSearchResponse {
+    RunSearchResponse {
         results,
         facets,
         total_matching,
-    })
+    }
 }
 
 #[tauri::command]
@@ -77,63 +73,43 @@ fn normalize_path(p: &str) -> String {
     s
 }
 
-/// Check if `entry_path` belongs to `filter_project` using path boundary matching.
-/// `/repo/a` matches `/repo/a` and `/repo/a/sub`, but NOT `/repo/ab`.
-fn path_matches_project(entry_path: &str, filter_project: &str) -> bool {
-    let norm_entry = normalize_path(entry_path);
-    let norm_filter = normalize_path(filter_project);
-
-    if norm_entry == norm_filter {
-        return true;
-    }
-    // Must be a prefix followed by `/`
-    norm_entry.starts_with(&format!("{}/", norm_filter))
-}
-
-fn apply_filters(entries: &[RunIndexEntry], filters: &RunSearchFilters) -> Vec<RunIndexEntry> {
+fn apply_filters<'a>(
+    entries: &'a [RunIndexEntry],
+    filters: &RunSearchFilters,
+) -> Vec<&'a RunIndexEntry> {
+    let query = filters.query.as_deref().unwrap_or_default().to_lowercase();
+    let tokens: Vec<_> = query.split_whitespace().collect();
+    let projects: Vec<_> = filters
+        .projects
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| normalize_path(p))
+        .collect();
+    let matches_query = |field: &str| {
+        let field = field.to_lowercase();
+        tokens.iter().any(|token| field.contains(token))
+    };
     entries
         .iter()
         .filter(|e| {
-            // Query: tokenized search — split by whitespace, ANY token matching
-            // at least one field is enough (OR logic). This is more forgiving for
-            // natural language queries like "哪些会话改过 auth.rs" where the
-            // Chinese part won't match but "auth.rs" will.
-            if let Some(ref q) = filters.query {
-                let tokens: Vec<String> = q
-                    .split_whitespace()
-                    .map(|t| t.to_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if !tokens.is_empty() {
-                    let prompt_lower = e.prompt_preview.to_lowercase();
-                    let name_lower = e
-                        .name
-                        .as_deref()
-                        .map(|n| n.to_lowercase())
-                        .unwrap_or_default();
-                    let cwd_lower = e.cwd.to_lowercase();
-
-                    let any_match = tokens.iter().any(|token| {
-                        prompt_lower.contains(token.as_str())
-                            || name_lower.contains(token.as_str())
-                            || cwd_lower.contains(token.as_str())
-                            || e.files_touched
-                                .iter()
-                                .any(|f| f.to_lowercase().contains(token.as_str()))
-                    });
-                    if !any_match {
-                        return false;
-                    }
-                }
+            // OR across tokens; lowercase each searched field once per row.
+            if !tokens.is_empty()
+                && !matches_query(&e.prompt_preview)
+                && !e.name.as_deref().is_some_and(matches_query)
+                && !matches_query(&e.cwd)
+                && !e.files_touched.iter().any(|f| matches_query(f))
+            {
+                return false;
             }
-
-            // Projects: path boundary match
-            if let Some(ref projects) = filters.projects {
-                if !projects.is_empty() {
-                    let matches = projects.iter().any(|p| path_matches_project(&e.cwd, p));
-                    if !matches {
-                        return false;
-                    }
+            if !projects.is_empty() {
+                let cwd = normalize_path(&e.cwd);
+                if !projects.iter().any(|project| {
+                    cwd.strip_prefix(project.as_str()).is_some_and(|suffix| {
+                        suffix.is_empty() || suffix.starts_with('/') || project == "/"
+                    })
+                }) {
+                    return false;
                 }
             }
 
@@ -194,11 +170,10 @@ fn apply_filters(entries: &[RunIndexEntry], filters: &RunSearchFilters) -> Vec<R
 
             true
         })
-        .cloned()
         .collect()
 }
 
-fn sort_entries(entries: &mut [RunIndexEntry], filters: &RunSearchFilters) {
+fn sort_entries(entries: &mut [&RunIndexEntry], filters: &RunSearchFilters) {
     let sort_by = filters.sort_by.as_deref().unwrap_or("date");
     let ascending = filters.sort_asc.unwrap_or(false);
 
@@ -303,18 +278,18 @@ fn compute_facets(entries: &[RunIndexEntry]) -> RunSearchFacets {
     }
 }
 
-fn entry_to_result(entry: RunIndexEntry) -> RunSearchResult {
+fn entry_to_result(entry: &RunIndexEntry) -> RunSearchResult {
     RunSearchResult {
-        run_id: entry.run_id,
-        cwd: entry.cwd,
-        agent: entry.agent,
-        model: entry.model,
-        status: entry.status,
-        started_at: entry.started_at,
-        ended_at: entry.ended_at,
-        name: entry.name,
-        prompt_preview: entry.prompt_preview,
-        tools_used: entry.tools_used,
+        run_id: entry.run_id.clone(),
+        cwd: entry.cwd.clone(),
+        agent: entry.agent.clone(),
+        model: entry.model.clone(),
+        status: entry.status.clone(),
+        started_at: entry.started_at.clone(),
+        ended_at: entry.ended_at.clone(),
+        name: entry.name.clone(),
+        prompt_preview: entry.prompt_preview.clone(),
+        tools_used: entry.tools_used.clone(),
         tool_call_count: entry.tool_call_count,
         files_touched_count: entry.files_touched.len() as u32,
         total_cost_usd: entry.total_cost_usd,
@@ -323,7 +298,7 @@ fn entry_to_result(entry: RunIndexEntry) -> RunSearchResult {
         duration_ms: entry.duration_ms,
         num_turns: entry.num_turns,
         has_errors: entry.has_errors,
-        error_summary: entry.error_summary,
+        error_summary: entry.error_summary.clone(),
     }
 }
 
@@ -616,7 +591,7 @@ mod tests {
         let mut e3 = make_entry("r3", "/repo", "claude", "medium");
         e3.total_cost_usd = 0.5;
 
-        let mut entries = vec![e1, e2, e3];
+        let mut entries = vec![&e1, &e2, &e3];
         let filters = RunSearchFilters {
             sort_by: Some("cost".to_string()),
             sort_asc: Some(false),

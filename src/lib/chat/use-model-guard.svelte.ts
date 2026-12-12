@@ -62,6 +62,7 @@ export function createModelGuard(ctx: ModelGuardContext): ModelGuardHandle {
   // For Anthropic, prefer CC's current active model, fall back to our saved default_model
   // (only if confirmed clean via three-state contamination check).
   $effect(() => {
+    if (store.agent !== "claude") return;
     if (!store.model) {
       // Don't overwrite model during loadRun async gap — loadRun will set it
       if (store.phase === "loading") return;

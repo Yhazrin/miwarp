@@ -19,13 +19,21 @@ use tauri::{Manager, WebviewWindow};
 /// `native_window_glass_material` settings. Safe to call from setup or
 /// after settings change; never panics, only logs.
 pub fn apply_for_setting<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let s = crate::storage::settings::get_user_settings();
-    if let Some(window) = app.get_webview_window("main") {
-        apply_to_window(
-            &window,
-            s.native_window_glass_enabled,
-            &s.native_window_glass_material,
-        );
+    let handle = app.clone();
+    // Settings commands run on the async runtime; AppKit views must only be
+    // created and removed on the main thread. Read settings inside the queued
+    // callback so rapid changes cannot restore a stale material.
+    if let Err(e) = app.run_on_main_thread(move || {
+        let s = crate::storage::settings::get_user_settings();
+        if let Some(window) = handle.get_webview_window("main") {
+            apply_to_window(
+                &window,
+                s.native_window_glass_enabled,
+                &s.native_window_glass_material,
+            );
+        }
+    }) {
+        log::warn!("[window_effect] failed to schedule native blur: {e}");
     }
 }
 
@@ -55,15 +63,25 @@ pub fn apply_to_window<R: tauri::Runtime>(
 fn apply<R: tauri::Runtime>(window: &WebviewWindow<R>, material: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+        use window_vibrancy::{
+            apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial, NSVisualEffectState,
+        };
+        // apply_vibrancy inserts a new view each time. Remove all tagged views,
+        // including the initial tauri.conf effect, before replacing the material.
+        while clear_vibrancy(window).map_err(|e| e.to_string())? {}
         // `sidebar` is the default — traditional material (~30–40px blur).
         // `header_view` is lighter (~15–20px) for users who want less frost.
         let mat = match material {
             "header_view" => NSVisualEffectMaterial::HeaderView,
             _ => NSVisualEffectMaterial::Sidebar,
         };
-        apply_vibrancy(window, mat, Some(NSVisualEffectState::Active), None)
-            .map_err(|e| e.to_string())
+        apply_vibrancy(
+            window,
+            mat,
+            Some(NSVisualEffectState::FollowsWindowActiveState),
+            None,
+        )
+        .map_err(|e| e.to_string())
     }
 
     #[cfg(target_os = "windows")]
@@ -99,8 +117,15 @@ fn clear<R: tauri::Runtime>(window: &WebviewWindow<R>) {
     {
         // `clear_vibrancy` exists on macOS — restores the default chrome.
         use window_vibrancy::clear_vibrancy;
-        if let Err(e) = clear_vibrancy(window) {
-            log::warn!("[window_effect] clear_vibrancy failed: {e}");
+        loop {
+            match clear_vibrancy(window) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    log::warn!("[window_effect] clear_vibrancy failed: {e}");
+                    break;
+                }
+            }
         }
     }
     #[cfg(target_os = "windows")]

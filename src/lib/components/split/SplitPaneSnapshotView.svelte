@@ -2,12 +2,12 @@
   SplitPaneSnapshotView — read-only inactive pane body with replayed timeline.
 -->
 <script lang="ts">
-  import type { PaneSnapshotWithRaw } from "$lib/split";
+  import type { PaneSnapshot } from "$lib/split";
   import SplitPaneTimelineView from "./SplitPaneTimelineView.svelte";
   import Icon from "$lib/components/Icon.svelte";
   import { t } from "$lib/i18n/index.svelte";
 
-  let { snapshot }: { snapshot: PaneSnapshotWithRaw } = $props();
+  let { snapshot }: { snapshot: PaneSnapshot } = $props();
 
   const runName = $derived(snapshot.run?.name ?? snapshot.run?.id?.slice(0, 12) ?? "—");
   const status = $derived(snapshot.run?.status ?? "pending");

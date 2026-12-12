@@ -119,20 +119,11 @@ pub fn extract_run_usage(run_id: &str) -> Option<RawRunUsage> {
         return Some(cached);
     }
 
-    // Detect per-turn cost mode: CLI imports have per-turn total_cost_usd
-    let is_per_turn_cost = {
-        let meta_path = super::super::run_dir(run_id).join("meta.json");
-        meta_path
-            .exists()
-            .then(|| {
-                fs::read_to_string(&meta_path)
-                    .ok()
-                    .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                    .and_then(|v| v.get("source").and_then(|s| s.as_str()).map(String::from))
-            })
-            .flatten()
-            == Some("cli_import".to_string())
-    };
+    // Codex exec reports usage for this invocation, not cumulative totals.
+    let is_per_turn_cost = fs::read_to_string(super::super::run_dir(run_id).join("meta.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .is_some_and(|meta| meta["source"] == "cli_import" || meta["agent"] == "codex");
 
     let result = scan_run_usage_inner(run_id, &path, is_per_turn_cost);
 
@@ -151,7 +142,7 @@ fn scan_run_usage_inner(
     path: &std::path::Path,
     is_per_turn_cost: bool,
 ) -> Option<RawRunUsage> {
-    let content = fs::read_to_string(path).ok()?;
+    let file = fs::File::open(path).ok()?;
 
     let mut total_cost: f64 = 0.0;
     let mut prev_cost: f64 = 0.0;
@@ -169,7 +160,7 @@ fn scan_run_usage_inner(
     let mut last_num_turns: u64 = 0;
     let mut last_model_usage: HashMap<String, ModelUsageSummary> = HashMap::new();
 
-    for line in content.lines() {
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -278,7 +269,7 @@ fn scan_run_usage_inner(
         last_num_turns = event
             .get("num_turns")
             .and_then(|v| v.as_u64())
-            .unwrap_or(last_num_turns);
+            .unwrap_or(last_num_turns + u64::from(is_per_turn_cost));
 
         // Sum duration_ms across turns (per-turn value, not cumulative)
         if let Some(d) = event.get("duration_ms").and_then(|v| v.as_u64()) {
@@ -421,16 +412,15 @@ fn write_usage_cache(
 /// Unparseable lines are skipped (debug-level count logged).
 pub fn count_user_messages(run_id: &str) -> (u32, u32) {
     let path = events_path(run_id);
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return (0, 0),
+    let Ok(file) = fs::File::open(path) else {
+        return (0, 0);
     };
 
     let mut total: u32 = 0;
     let mut normal: u32 = 0;
     let mut skipped: u32 = 0;
 
-    for line in content.lines() {
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -468,6 +458,28 @@ pub fn count_user_messages(run_id: &str) -> (u32, u32) {
     (total, normal)
 }
 
+/// Before 1.2, pipe turns only recorded their final user/assistant text as
+/// raw run events. Convert those rows on read, without rewriting user logs.
+/// Old raw rows and bus rows had independent cursors; never let one suppress
+/// the other during a full replay.
+fn legacy_pipe_message(row: &serde_json::Value, run_id: &str) -> Option<serde_json::Value> {
+    let payload = &row["payload"];
+    if payload["source"] != "ui_chat" || payload["on_bus"] == true {
+        return None;
+    }
+    let id = row["id"].as_str()?;
+    let text = payload["text"].as_str()?;
+    let mut event = match row["type"].as_str()? {
+        "user" => serde_json::json!({"type":"user_message", "uuid":id}),
+        "assistant" => serde_json::json!({"type":"message_complete", "message_id":id}),
+        _ => return None,
+    };
+    event["run_id"] = run_id.into();
+    event["text"] = text.into();
+    event["ts"] = row["timestamp"].clone();
+    Some(event)
+}
+
 pub fn list_bus_events(run_id: &str, since_seq: Option<u64>) -> Vec<serde_json::Value> {
     log::debug!(
         "[storage/events] list_bus_events: run_id={}, since_seq={:?}",
@@ -492,10 +504,19 @@ pub fn list_bus_events(run_id: &str, since_seq: Option<u64>) -> Vec<serde_json::
             Err(_) => continue,
         };
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("\"_bus\"") {
+        if !trimmed.contains("\"_bus\"") {
+            if (trimmed.contains("\"user\"") || trimmed.contains("\"assistant\""))
+                && trimmed.contains("\"ui_chat\"")
+            {
+                if let Ok(row) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if min_seq == 0 || row["seq"].as_u64().is_some_and(|seq| seq > min_seq) {
+                        result.extend(legacy_pipe_message(&row, run_id));
+                    }
+                }
+            }
             continue;
         }
-        let Some(v) = serde_json::from_str::<serde_json::Value>(trimmed).ok() else {
+        let Some(mut v) = serde_json::from_str::<serde_json::Value>(trimmed).ok() else {
             continue;
         };
         let Some(true) = v.get("_bus").and_then(|b| b.as_bool()) else {
@@ -516,10 +537,14 @@ pub fn list_bus_events(run_id: &str, since_seq: Option<u64>) -> Vec<serde_json::
         if !REPLAY_TYPES.contains(&etype) {
             continue;
         }
-        let mut event = event.clone();
+        let run_state = etype == "run_state";
+        let mut event = v["event"].take();
+        if run_state && event["state"] == "starting" {
+            event["state"] = "running".into();
+        }
         if let Some(obj) = event.as_object_mut() {
-            if let Some(ts) = v.get("ts") {
-                obj.insert("ts".to_string(), ts.clone());
+            if let Some(ts) = v.get_mut("ts") {
+                obj.insert("ts".to_string(), ts.take());
             }
             obj.insert("_seq".to_string(), serde_json::Value::Number(seq.into()));
         }

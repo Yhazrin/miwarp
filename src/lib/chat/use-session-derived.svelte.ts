@@ -115,6 +115,18 @@ export function createSessionDerived(ctx: SessionDerivedContext): SessionDerived
   // ── Derived: cumulative session token totals ──
 
   const cumulativeTokens = $derived.by(() => {
+    if (store.agent === "codex" && store.turnUsages.length) {
+      return store.turnUsages.reduce(
+        (total, turn) => {
+          total.input += turn.inputTokens;
+          total.output += turn.outputTokens;
+          total.cacheRead += turn.cacheReadTokens;
+          total.cacheWrite += turn.cacheWriteTokens;
+          return total;
+        },
+        { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      );
+    }
     const mu = store.usage.modelUsage;
     if (!mu || Object.keys(mu).length === 0) {
       return {
@@ -161,6 +173,7 @@ export function createSessionDerived(ctx: SessionDerivedContext): SessionDerived
   // ── Derived: provider-aware model list ──
 
   const platformModels = $derived.by((): CliModelInfo[] => {
+    if (store.agent !== "claude") return [];
     const pid = store.platformId;
     if (!pid || pid === "anthropic") return [];
     const settings = getSettings();

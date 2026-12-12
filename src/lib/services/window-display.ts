@@ -7,6 +7,12 @@
  */
 import { applyUiZoomCssVar, clampUiZoom } from "$lib/utils/ui-zoom";
 import { IS_MAC, IS_WINDOWS } from "$lib/utils/platform";
+import { getTransport } from "$lib/transport";
+
+/** Browser clients and Linux have no native material behind their webview. */
+export function supportsNativeWindowGlass(): boolean {
+  return getTransport().isDesktop() && (IS_MAC || IS_WINDOWS);
+}
 
 type Platform = "platform-windows" | "platform-macos" | "platform-linux";
 
@@ -20,7 +26,7 @@ function detectPlatform(): Platform {
 type PerfMode = "quality" | "balanced" | "performance";
 
 function resolvePerfMode(mode: string | undefined, platform: Platform): PerfMode {
-  if (mode && mode !== "auto") return mode as PerfMode;
+  if (mode === "quality" || mode === "balanced" || mode === "performance") return mode;
   if (platform === "platform-windows") return "performance";
   if (platform === "platform-linux") return "balanced";
   return "quality";

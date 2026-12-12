@@ -833,29 +833,12 @@ async fn graceful_shutdown_actors(app: &tauri::AppHandle) {
     }
 
     // ── Kill remaining stream processes ──
-    // ProcessMap lock is only held briefly (run_agent/stop_process do remove-then-await),
-    // but we keep a timeout as a defensive fallback.
     if let Some(process_map) = app.try_state::<ProcessMap>() {
-        let to_kill = match tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            let mut map = process_map.lock().await;
-            map.drain().collect::<Vec<_>>()
-        })
-        .await
-        {
-            Ok(vec) => vec,
-            Err(_) => {
-                log::warn!(
-                    "[app] graceful shutdown: ProcessMap lock timeout, \
-                     skipping (kill_on_drop / Job Object may handle)"
-                );
-                Vec::new()
-            }
-        };
-        for (run_id, mut child) in to_kill {
-            log::debug!("[app] graceful shutdown: killing stream process {}", run_id);
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-        }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::agent::stream::stop_all(&process_map),
+        )
+        .await;
     }
 
     log::debug!("[app] graceful shutdown complete");

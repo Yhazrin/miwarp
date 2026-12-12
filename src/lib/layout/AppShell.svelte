@@ -33,6 +33,7 @@
   import AppIconRail from "$lib/layout/AppIconRail.svelte";
   import SidebarContentPanel from "$lib/layout/SidebarContentPanel.svelte";
   import ShellMainSurface from "$lib/layout/ShellMainSurface.svelte";
+  import { supportsNativeWindowGlass } from "$lib/services/window-display";
 
   import { projectSelectionStore as pss } from "$lib/layout/project-selection-store.svelte";
   import { runsSidebarStore as rss } from "$lib/layout/runs-sidebar-store.svelte";
@@ -373,7 +374,9 @@
   const iconRailEnabled = $derived(settings?.icon_rail_enabled !== false);
   const mascotEnabled = $derived(settings?.mascot_enabled !== false);
   const uiZoom = $derived(clampUiZoom(settings?.ui_zoom));
-  const nativeWindowGlassEnabled = $derived(settings?.native_window_glass_enabled !== false);
+  const nativeWindowGlassEnabled = $derived(
+    supportsNativeWindowGlass() && settings?.native_window_glass_enabled !== false,
+  );
 
   function navigateToChatRun(
     targetRunId: string,
@@ -714,7 +717,10 @@
 
   $effect(() => {
     if (typeof document === "undefined") return;
-    document.documentElement.classList.toggle("native-glass-enabled", nativeWindowGlassEnabled);
+    const root = document.documentElement;
+    root.classList.toggle("native-glass-enabled", nativeWindowGlassEnabled);
+    root.classList.toggle("native-glass-disabled", settings?.native_window_glass_enabled === false);
+    return () => root.classList.remove("native-glass-enabled", "native-glass-disabled");
   });
 
   afterNavigate(({ to }) => {

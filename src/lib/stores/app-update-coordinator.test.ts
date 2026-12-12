@@ -249,13 +249,18 @@ describe("AppUpdateCoordinator", () => {
         onProgress?.({ phase: "downloading", percent: 0 });
         onProgress?.({ phase: "downloading", percent: 50 });
         onProgress?.({ phase: "downloading", percent: 100 });
+        expect((await appUpdateCoordinator.checkForUpdate({ silent: true })).phase).toBe(
+          "downloading",
+        );
         onProgress?.({ phase: "installing", percent: 100 });
+        expect((await appUpdateCoordinator.checkForUpdate()).phase).toBe("installing");
         onProgress?.({ phase: "ready_to_restart", percent: null });
       });
 
       await appUpdateCoordinator.installUpdate();
 
-      expect(appUpdateCoordinator.phase).toBe("ready_to_restart");
+      expect((await appUpdateCoordinator.checkForUpdate()).phase).toBe("ready_to_restart");
+      expect(mockCheck).toHaveBeenCalledTimes(1);
     });
   });
 

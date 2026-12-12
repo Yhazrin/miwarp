@@ -321,8 +321,6 @@ pub struct CdpTarget {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn test_cdp_message_serialization() {
         let msg = serde_json::json!({

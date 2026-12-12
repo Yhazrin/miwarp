@@ -86,6 +86,13 @@ export interface Transport {
 
 /** Default timeout per command category */
 const CMD_TIMEOUTS: Record<string, number> = {
+  // Installers have a five-minute backend deadline, plus local probing/IPC overhead.
+  run_cli_update: 360_000,
+  update_claude_cli: 360_000,
+  update_codex_cli: 360_000,
+  update_mimo_cli: 360_000,
+  update_ccswitch: 360_000,
+  detect_cli_tool: 45_000,
   // Long-running: start, send, resume
   start_session: 45_000,
   send_session_message: 45_000,

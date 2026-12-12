@@ -536,7 +536,7 @@ export function reduceDefault(
               api
                 .getRun(snapId)
                 .then((r) => {
-                  if (store.run?.id === snapId) store.run = r;
+                  if (store.run?.id === snapId && store.phase === termPhase) store.run = r;
                   import("$lib/services/notification-listener")
                     .then((m) => m.cacheRun(r))
                     .catch((e) => dbgWarn("store", "cacheRun after terminal failed:", e));
@@ -545,7 +545,13 @@ export function reduceDefault(
             }
           }
         }
-        if (ev.state === "running" || ev.state === "idle") {
+        if (
+          ev.state === "running" ||
+          ev.state === "idle" ||
+          ev.state === "completed" ||
+          ev.state === "failed" ||
+          ev.state === "stopped"
+        ) {
           if (ctx) ctx.runStatus = ev.state;
           else if (store.run) store.run = { ...store.run, status: ev.state };
         }

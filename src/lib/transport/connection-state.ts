@@ -116,6 +116,7 @@ const VALID_TRANSITIONS: Record<ConnectionStateValue, ConnectionStateValue[]> = 
     ConnectionState.Disposed,
   ],
   [ConnectionState.Open]: [
+    ConnectionState.AuthFailed,
     ConnectionState.Reconnecting,
     ConnectionState.Closed,
     ConnectionState.Disposed,
@@ -189,6 +190,7 @@ export class ConnectionStateMachine {
         dbgWarn("transport", "connectionState.listenerError", { error: e });
       }
     }
+    if (to === ConnectionState.Disposed) this.listeners.clear();
     return true;
   }
 

@@ -246,10 +246,12 @@ export interface TokenUsage {
 export type SessionMode = "new" | "resume" | "continue" | "fork";
 
 export interface ChatDelta {
+  run_id: string;
   text: string;
 }
 
 export interface ChatDone {
+  run_id: string;
   ok: boolean;
   code: number;
   error?: string;

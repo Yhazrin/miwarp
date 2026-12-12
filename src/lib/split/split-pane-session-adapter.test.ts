@@ -162,4 +162,22 @@ describe("SplitPaneSessionAdapter — switchGeneration guards (P0-1)", () => {
     expect(pane.cachedSnapshot).not.toBeNull();
     expect(pane.loadState).toBe("ready");
   });
+  it("a slow leaving snapshot never delays or reopens the previous selection", async () => {
+    const previous = makePane({ runId: "A", runtimeState: "inactive" });
+    const destination = makePane({ runId: "B" });
+    const ctx = { switchGeneration: 1 };
+    const delayed = controllable<never>();
+    vi.mocked(api.getRun).mockReturnValueOnce(delayed.promise);
+    vi.mocked(api.getBusEvents).mockResolvedValueOnce([]);
+    const store = makeFakeSessionStore();
+    vi.mocked(store.loadRun).mockResolvedValue(undefined);
+    const switching = splitPaneSessionAdapter.switchActive(store, previous, destination, ctx);
+    expect(store.loadRun).toHaveBeenCalledWith("B", undefined);
+    ctx.switchGeneration++;
+    delayed.resolve({ id: "A" } as never);
+    await switching;
+    expect(store.loadRun).toHaveBeenCalledTimes(1);
+    expect(destination.loadState).toBe("loading");
+    expect(previous.cachedSnapshot).not.toHaveProperty("rawBusEvents");
+  });
 });

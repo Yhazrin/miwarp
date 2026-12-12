@@ -13,7 +13,9 @@ android {
     defaultConfig {
         applicationId = "com.miwarp.mobile"
         minSdk = 26
-        targetSdk = 35        versionCode = 1001003        versionName = "1.1.3"
+        targetSdk = 35
+        versionCode = 1002000
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

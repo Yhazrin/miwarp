@@ -1,24 +1,28 @@
-use crate::agent::claude_stream::augmented_path;
+use crate::agent::control_plane::adapter::{parse_version_line, probe_output};
 use crate::models::{CliCheckResult, LocalProxyStatus};
-use crate::process_ext::HideConsole;
-use std::process::Command;
 
-/// One-click update for Claude Code. Claude Code ships via two channels that
-/// don't share a single update path:
-/// - Official installer (macOS/Linux: `~/.local/bin/claude` symlink to
-///   `~/.local/share/claude/versions/<ver>`). The installer exposes a
-///   `claude update` subcommand which we must use — running
-///   `npm install -g @anthropic-ai/claude-code` only updates a parallel copy
-///   under `node_modules`, leaving the user's actual `claude` binary stale.
-/// - npm (`npm install -g @anthropic-ai/claude-code`).
-///
-/// We detect which one is in use by looking at the `which claude` path: if it
-/// resolves inside a `node_modules` tree, the user is on the npm channel;
-/// otherwise we assume the official installer and prefer `claude update`.
-/// Falls back to npm if `claude update` itself fails (e.g. user has the
-/// npm-global copy in PATH but also has the official installer shadowing it).
+async fn probe_version(agent: String, binary: String) -> Result<CliCheckResult, String> {
+    let path =
+        tokio::task::spawn_blocking(move || crate::agent::claude_stream::which_binary(&binary))
+            .await
+            .map_err(|error| error.to_string())?;
+    let version = match path.as_deref() {
+        Some(found) => probe_output(found, &["--version"], 10_000)
+            .await
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| parse_version_line(&String::from_utf8_lossy(&out.stdout))),
+        None => None,
+    };
+    Ok(CliCheckResult {
+        agent,
+        found: path.is_some(),
+        path,
+        version,
+    })
+}
+
 #[tauri::command]
-
 pub async fn check_agent_cli(agent: String) -> Result<CliCheckResult, String> {
     let binary = match agent.as_str() {
         "claude" => "claude",
@@ -29,46 +33,7 @@ pub async fn check_agent_cli(agent: String) -> Result<CliCheckResult, String> {
         _ => return Err(format!("Unknown agent: {}", agent)),
     };
 
-    log::debug!("[diagnostics] check_agent_cli: agent={}", agent);
-    let aug_path = augmented_path();
-
-    // Check if binary exists (cross-platform: uses `where` on Windows, `which` on Unix)
-    let (found, path) = match crate::agent::claude_stream::which_binary(binary) {
-        Some(p) => (true, Some(p)),
-        None => (false, None),
-    };
-
-    // Get version if found
-    let version = if found {
-        let ver_output = Command::new(binary)
-            .arg("--version")
-            .env("PATH", &aug_path)
-            .hide_console()
-            .output();
-        match ver_output {
-            Ok(output) if output.status.success() => {
-                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                // Strip trailing suffix like " (Claude Code)" to get bare semver
-                Some(raw.find(" (").map(|i| raw[..i].to_string()).unwrap_or(raw))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    log::debug!(
-        "[diagnostics] check_agent_cli result: agent={}, found={}, path={:?}",
-        agent,
-        found,
-        path
-    );
-    Ok(CliCheckResult {
-        agent,
-        found,
-        path,
-        version,
-    })
+    probe_version(agent, binary.into()).await
 }
 
 /// Multi-source detection for known CLI tools. Unlike `check_cli_binary`
@@ -81,38 +46,12 @@ pub async fn check_agent_cli(agent: String) -> Result<CliCheckResult, String> {
 /// through to the generic PATH probe.
 #[tauri::command]
 pub async fn detect_cli_tool(tool_id: String) -> Result<DetectCliToolResult, String> {
-    use crate::agent::cli_update::detect_ccswitch;
-
-    let info = match tool_id.as_str() {
-        "ccswitch" | "cc-switch" => detect_ccswitch(),
-        // For tools without a dedicated detector, fall through to a generic
-        // PATH probe and synthesize an InstallInfo.
-        other => {
-            let name = match other {
-                "claude-code" | "claude" => "claude",
-                "codex" => "codex",
-                "mimo" | "mimocode" => "mimo",
-                _ => other,
-            };
-            crate::agent::cli_update::detect_via_path(name)
-        }
-    };
-
-    log::debug!(
-        "[diagnostics] detect_cli_tool: id={} found={} version={:?} method={}",
-        tool_id,
-        info.found,
-        info.version,
-        info.method.as_str()
-    );
-
-    Ok(DetectCliToolResult {
-        tool_id,
-        found: info.found,
-        version: info.version,
-        install_method: info.method.as_str().to_string(),
-        install_path: info.install_path,
-    })
+    let mut info = super::cli_inventory::detect_local_tool(&tool_id).await?;
+    match super::cli_inventory::latest_version(&tool_id, &info).await {
+        Ok(version) => info.latest_version = Some(version),
+        Err(error) => info.check_error = Some(error),
+    }
+    Ok(info)
 }
 
 /// Tool-agnostic install descriptor returned by `detect_cli_tool`. Mirrors
@@ -125,6 +64,8 @@ pub struct DetectCliToolResult {
     pub version: Option<String>,
     pub install_method: String,
     pub install_path: Option<String>,
+    pub latest_version: Option<String>,
+    pub check_error: Option<String>,
 }
 
 /// Probe an arbitrary CLI binary by name. Unlike `check_agent_cli`, this is
@@ -136,44 +77,7 @@ pub struct DetectCliToolResult {
 /// install channels.
 #[tauri::command]
 pub async fn check_cli_binary(name: String) -> Result<CliCheckResult, String> {
-    let aug_path = augmented_path();
-
-    let (found, path) = match crate::agent::claude_stream::which_binary(&name) {
-        Some(p) => (true, Some(p)),
-        None => (false, None),
-    };
-
-    let version = if found {
-        let probe = Command::new(&name)
-            .arg("--version")
-            .env("PATH", &aug_path)
-            .hide_console()
-            .output();
-        match probe {
-            Ok(output) if output.status.success() => {
-                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let cleaned = raw.find(" (").map(|i| raw[..i].to_string()).unwrap_or(raw);
-                Some(cleaned)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    log::debug!(
-        "[diagnostics] check_cli_binary name={} found={} path={:?} version={:?}",
-        name,
-        found,
-        path,
-        version
-    );
-    Ok(CliCheckResult {
-        agent: name,
-        found,
-        path,
-        version,
-    })
+    probe_version(name.clone(), name).await
 }
 
 // ── Local proxy detection ──

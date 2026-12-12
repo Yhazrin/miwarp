@@ -1,6 +1,6 @@
 import { checkForUpdates } from "$lib/api";
 import type { UpdateInfo } from "$lib/types";
-import { dbg, dbgWarn } from "$lib/utils/debug";
+import { dbgWarn } from "$lib/utils/debug";
 
 export type AppUpdatePhase =
   | "idle"
@@ -40,38 +40,7 @@ async function isDesktopTauri(): Promise<boolean> {
 
 /** Prefer signed in-app updater; fall back to GitHub release download page. */
 export async function discoverAppUpdate(): Promise<AppUpdateOffer | null> {
-  if (await isDesktopTauri()) {
-    try {
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const update = await check();
-      if (update) {
-        dbg("app-updater", "in-app update available", update.version);
-        return {
-          kind: "in_app",
-          version: update.version,
-          currentVersion: update.currentVersion,
-          notes: update.body ?? "",
-        };
-      }
-    } catch (e) {
-      dbgWarn("app-updater", "in-app check failed, falling back to GitHub API", e);
-    }
-  }
-
-  const info = await checkForUpdates();
-  if (info.error) {
-    dbgWarn("app-updater", "GitHub check error:", info.error);
-    return null;
-  }
-  if (!info.hasUpdate) return null;
-  if (!info.downloadUrl) return null;
-
-  return {
-    kind: "external",
-    version: info.latestVersion,
-    currentVersion: info.currentVersion,
-    downloadUrl: info.downloadUrl,
-  };
+  return (await checkAppUpdateStatus()).offer;
 }
 
 export async function checkAppUpdateStatus(): Promise<{
@@ -84,6 +53,7 @@ export async function checkAppUpdateStatus(): Promise<{
       const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
       if (update) {
+        await update.close();
         return {
           offer: {
             kind: "in_app",
@@ -147,26 +117,30 @@ export async function installInAppUpdate(
   let downloaded = 0;
   let contentLength = 0;
 
-  await update.downloadAndInstall((event) => {
-    switch (event.event) {
-      case "Started":
-        contentLength = event.data.contentLength ?? 0;
-        onProgress?.({ phase: "downloading", percent: 0 });
-        break;
-      case "Progress":
-        downloaded += event.data.chunkLength;
-        if (contentLength > 0) {
-          onProgress?.({
-            phase: "downloading",
-            percent: Math.min(100, Math.round((downloaded / contentLength) * 100)),
-          });
-        }
-        break;
-      case "Finished":
-        onProgress?.({ phase: "installing", percent: 100 });
-        break;
-    }
-  });
+  try {
+    await update.downloadAndInstall((event) => {
+      switch (event.event) {
+        case "Started":
+          contentLength = event.data.contentLength ?? 0;
+          onProgress?.({ phase: "downloading", percent: 0 });
+          break;
+        case "Progress":
+          downloaded += event.data.chunkLength;
+          if (contentLength > 0) {
+            onProgress?.({
+              phase: "downloading",
+              percent: Math.min(100, Math.round((downloaded / contentLength) * 100)),
+            });
+          }
+          break;
+        case "Finished":
+          onProgress?.({ phase: "installing", percent: 100 });
+          break;
+      }
+    });
+  } finally {
+    await update.close();
+  }
 
   onProgress?.({ phase: "ready_to_restart", percent: null });
 }

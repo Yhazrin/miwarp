@@ -1,5 +1,5 @@
-use crate::agent::spawn::build_agent_command;
-use crate::agent::stream::{run_agent, ProcessMap};
+use crate::agent::spawn::build_pipe_command;
+use crate::agent::stream::{run_agent, PipeRequest, PipeTurn, ProcessMap};
 use crate::models::{max_attachment_size, Attachment, BusEvent, RunEventType, RunStatus};
 use crate::run_core::{ClientMessageState, TerminalReason};
 use crate::storage;
@@ -19,11 +19,7 @@ fn safe_filename(name: &str) -> String {
             }
         })
         .collect();
-    let truncated = if cleaned.len() > 120 {
-        &cleaned[..120]
-    } else {
-        &cleaned
-    };
+    let truncated = &cleaned[..cleaned.floor_char_boundary(120)];
     if truncated.is_empty() {
         "attachment.bin".to_string()
     } else {
@@ -89,7 +85,7 @@ pub async fn send_chat_message(
     }
 
     let message = message.trim().to_string();
-    if message.is_empty() {
+    if message.is_empty() && attachments.as_ref().is_none_or(Vec::is_empty) {
         return Err("message is required".to_string());
     }
 
@@ -166,29 +162,22 @@ pub async fn send_chat_message(
         }
     }
 
-    // P0-5: stop any in-flight pipe child for this run_id before spawning a
-    // new one. Without this, rapid Send → Send → Send would queue N parallel
-    // children racing on the same `run_id` and corrupting the event log. The
-    // kill is best-effort with a short timeout so we never block the UI.
-    {
-        let pm = process_map.inner().clone();
-        if crate::agent::stream::stop_process(&pm, &run_id).await {
-            log::debug!(
-                "[chat] stopped prior in-flight pipe child for run_id={} before new send",
-                run_id
-            );
-        }
-    }
+    // Overlapping sends must never cancel someone else's accepted turn.
+    // A deliberate stop is handled by stop_run and drains both readers first.
+    let mut turn = PipeTurn::reserve(process_map.inner(), &run_id)?;
 
     // Handle attachments
     let attachments = attachments.unwrap_or_default();
     let mut attachment_paths: Vec<(String, String, String, u64)> = vec![]; // (path, name, type, size)
 
+    if attachments.len() > 8 {
+        return Err("At most 8 attachments per message".into());
+    }
     if !attachments.is_empty() {
         let upload_dir = std::env::temp_dir().join("miwarp-uploads").join(&run_id);
         fs::create_dir_all(&upload_dir).map_err(|e| e.to_string())?;
 
-        for att in attachments.iter().take(8) {
+        for att in &attachments {
             if att.content_base64.is_empty() {
                 continue;
             }
@@ -201,13 +190,10 @@ pub async fn send_chat_message(
             }
             let limit = max_attachment_size(&att.mime_type) as usize;
             if bytes.len() > limit {
-                log::warn!(
-                    "[chat] skipping oversized attachment: {} ({} bytes > {} limit)",
-                    att.name,
-                    bytes.len(),
-                    limit
-                );
-                continue;
+                return Err(format!(
+                    "Attachment {} exceeds the {} byte limit",
+                    att.name, limit
+                ));
             }
 
             let base = safe_filename(&att.name);
@@ -225,9 +211,13 @@ pub async fn send_chat_message(
                 full_path.to_string_lossy().to_string(),
                 att.name.clone(),
                 att.mime_type.clone(),
-                att.size,
+                bytes.len() as u64,
             ));
         }
+    }
+
+    if attachment_paths.is_empty() && message.is_empty() {
+        return Err("message is required".into());
     }
 
     // Build prompt with attachments
@@ -247,76 +237,40 @@ pub async fn send_chat_message(
     };
     let full_prompt = format!("{}{}", message, attachment_text);
 
-    // Add user event
-    let att_json: Vec<serde_json::Value> = attachment_paths
-        .iter()
-        .map(|(path, name, mime, size)| {
-            serde_json::json!({ "name": name, "type": mime, "size": size, "path": path })
-        })
-        .collect();
-
-    if let Err(e) = storage::events::append_event(
-        &run_id,
-        RunEventType::User,
-        serde_json::json!({
-            "text": message,
-            "source": "ui_chat",
-            "attachments": att_json
-        }),
-    ) {
-        log::warn!("[chat] failed to log user event: {}", e);
-    }
-
-    // Pipe mode (Codex)
-    log::debug!(
-        "[chat] spawning pipe mode: run_id={}, agent={}",
-        run_id,
-        run.agent
-    );
-    // Update run status to running
-    if let Err(e) = storage::runs::update_status(&run_id, RunStatus::Running, None, None) {
-        log::warn!("[chat] failed to update status to Running: {}", e);
-    }
-
-    // P0-4: mirror the session_actor contract — emit a starting RunState on
-    // the bus before we spawn the child process, so browser-mode /
-    // EventMiddleware / SessionStore observers see the same lifecycle
-    // transitions as the stream-mode path. Without this, pipe-mode UI
-    // would only learn the run started when the first delta arrives.
-    let bus_emitter = app
-        .state::<Arc<crate::web_server::broadcaster::BroadcastEmitter>>()
-        .inner()
-        .clone();
-    bus_emitter.persist_and_emit(
-        &run_id,
-        &BusEvent::RunState {
-            run_id: run_id.clone(),
-            state: "starting".to_string(),
-            exit_code: None,
-            error: None,
-        },
-    );
-
     // Build unified adapter settings
     let agent_settings = storage::settings::get_agent_settings(&run.agent);
-    let user_settings = storage::settings::get_user_settings();
-    let mut adapter_settings =
-        crate::agent::adapter::build_adapter_settings(&agent_settings, &user_settings, model);
+    let mut user_settings = storage::settings::get_user_settings();
+    // The global model belongs to Claude, not a pipe runtime.
+    user_settings.default_model = None;
+    let mut adapter_settings = crate::agent::adapter::build_adapter_settings(
+        &agent_settings,
+        &user_settings,
+        model.or_else(|| run.model.clone()),
+    );
+    if run.agent == "codex" && adapter_settings.model != agent_settings.model {
+        // A saved effort belongs to the model it was selected for.
+        adapter_settings.effort = None;
+    }
     super::session::apply_project_desk_context(&mut adapter_settings, &mut run);
 
-    // OpenCode resumes by starting a new turn process with the persisted session ID.
-    let conversation_id = match run.resolved_conversation_ref() {
-        Some(crate::models::ConversationRef::OpenCodeSession(id)) => Some(id),
+    use crate::models::ConversationRef;
+    let conversation_id = match (run.agent.as_str(), run.resolved_conversation_ref()) {
+        ("codex", Some(ConversationRef::CodexThread(id)))
+        | ("opencode", Some(ConversationRef::OpenCodeSession(id))) => Some(id),
         _ => None,
     };
-
-    // Build command
-    let (command, args) = build_agent_command(
+    let images: Vec<&str> = attachment_paths
+        .iter()
+        .filter(|(_, _, mime, _)| mime.starts_with("image/"))
+        .map(|(path, ..)| path.as_str())
+        .collect();
+    let (command, args) = build_pipe_command(
         &run.agent,
         &full_prompt,
         &adapter_settings,
-        true, // print mode
+        true,
         conversation_id.as_deref(),
+        &images,
     )?;
 
     // P0-3 crash-aware dedupe — stage one of three. We durably record
@@ -339,118 +293,134 @@ pub async fn send_chat_message(
         }
     }
 
-    // Spawn agent in background. Note: in this branch we transition the
-    // journal from `Prepared` → `Dispatched` synchronously *before*
-    // the tokio::spawn closure runs. The closure still owns the
-    // terminal transition (Completed / SpawnFailed) so a panic inside
-    // `run_agent` does not leak a `Prepared` row.
-    let pm = process_map.inner().clone();
-    let app_clone = app.clone();
-    let agent_clone = run.agent.clone();
-    let cwd = run.cwd.clone();
-    let cid_for_dispatched = client_message_id.clone();
-    let cid_for_terminal = client_message_id.clone();
-    let run_id_for_dispatched = run_id.clone();
-    let run_id_for_terminal = run_id.clone();
-
-    // P0-3 stage two — promote `Prepared` → `Dispatched`. We do this
-    // synchronously because by the time the tokio::spawn closure is
-    // scheduled the spawn will already have succeeded (the closure
-    // only owns the *terminal* transition once the child exits).
-    //
-    // If we crash between record_prepared and record_dispatched the
-    // cid will stay `Prepared`, which is exactly the "ambiguous" state
-    // we want retries to surface so the frontend never silently
-    // double-spawns.
-    if let Some(ref cid) = cid_for_dispatched {
-        if let Err(error) = storage::run_journal::record_dispatched(&run_id_for_dispatched, cid) {
-            // A failure here means the journal is degraded; surface
-            // it as a typed error instead of silently swallowing.
-            log::error!(
-                "[chat] P0-3 record_dispatched failed for client_message_id={}: {}",
-                cid,
-                error
-            );
-            // Best-effort: also stamp Terminal(SpawnFailed) so the
-            // cid cannot be confused as still-pending. We do not
-            // return Ok here because we couldn't fully confirm the
-            // transition — the caller will retry-or-resend.
-            let _ = storage::run_journal::record_terminal(
-                &run_id_for_dispatched,
-                cid,
-                TerminalReason::SpawnFailed {
-                    message: format!("record_dispatched failed: {error}"),
-                },
-            );
+    let request = PipeRequest {
+        run_id: run_id.clone(),
+        command,
+        args,
+        cwd: run.cwd,
+        agent: run.agent,
+        persist_thread: !adapter_settings.no_session_persistence,
+    };
+    let mut child = request.spawn().inspect_err(|error| {
+        fail_pipe_turn(&app, &run_id, client_message_id.as_deref(), error);
+    })?;
+    if let Some(cid) = client_message_id.as_deref() {
+        if let Err(error) = storage::run_journal::record_dispatched(&run_id, cid) {
+            let _ = child.kill().await;
+            fail_pipe_turn(&app, &run_id, Some(cid), &error);
             return Err(error);
         }
     }
 
-    tokio::spawn(async move {
-        match run_agent(
-            app_clone.clone(),
-            pm,
-            run_id_for_terminal.clone(),
-            command,
-            args,
-            cwd,
-            agent_clone,
+    // Add user event
+    let att_json: Vec<serde_json::Value> = attachment_paths
+        .iter()
+        .map(|(path, name, mime, size)| {
+            serde_json::json!({ "name": name, "type": mime, "size": size, "path": path })
+        })
+        .collect();
+
+    if let Err(e) = app
+        .state::<Arc<storage::events::EventWriter>>()
+        .append_event(
+            &run_id,
+            RunEventType::User,
+            serde_json::json!({
+                "text": message,
+                "source": "ui_chat",
+                "on_bus": true,
+                "attachments": att_json
+            }),
         )
-        .await
-        {
-            Ok(()) => {
-                if let Some(ref cid) = cid_for_terminal {
-                    if let Err(error) = storage::run_journal::record_terminal(
-                        &run_id_for_terminal,
-                        cid,
-                        TerminalReason::Completed,
-                    ) {
-                        log::warn!(
-                            "[chat] P0-3 record_terminal(Completed) failed for client_message_id={}: {}",
-                            cid,
-                            error
-                        );
+    {
+        log::warn!("[chat] failed to log user event: {}", e);
+    }
+
+    // Update run status to running
+    if let Err(e) = storage::runs::update_status(&run_id, RunStatus::Running, None, None) {
+        log::warn!("[chat] failed to update status to Running: {}", e);
+    }
+
+    // P0-4: mirror the session_actor contract — emit a running RunState on
+    // the bus before consuming any child output, so browser-mode /
+    // EventMiddleware / SessionStore observers see the same lifecycle
+    // transitions as the stream-mode path. Without this, pipe-mode UI
+    // would only learn the run started when the first delta arrives.
+    let bus_emitter = app
+        .state::<Arc<crate::web_server::broadcaster::BroadcastEmitter>>()
+        .inner()
+        .clone();
+    bus_emitter.persist_and_emit(
+        &run_id,
+        &BusEvent::RunState {
+            run_id: run_id.clone(),
+            state: "running".to_string(),
+            exit_code: None,
+            error: None,
+        },
+    );
+
+    bus_emitter.persist_and_emit(
+        &run_id,
+        &BusEvent::UserMessage {
+            run_id: run_id.clone(),
+            text: message,
+            uuid: Some(
+                client_message_id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            ),
+        },
+    );
+
+    tokio::spawn(async move {
+        match run_agent(app.clone(), &mut turn, request, child).await {
+            Ok(reason) => {
+                if let Some(cid) = client_message_id.as_deref() {
+                    if let Err(error) = storage::run_journal::record_terminal(&run_id, cid, reason)
+                    {
+                        log::warn!("[chat] failed to record terminal state for {cid}: {error}");
                     }
                 }
             }
-            Err(e) => {
-                // Spawn / runtime failure — stamp Terminal(SpawnFailed)
-                // so a retry with the same cid refuses to re-spawn and
-                // the frontend can render the explicit failure.
-                if let Some(ref cid) = cid_for_terminal {
-                    if let Err(term_err) = storage::run_journal::record_terminal(
-                        &run_id_for_terminal,
-                        cid,
-                        TerminalReason::SpawnFailed { message: e.clone() },
-                    ) {
-                        log::warn!(
-                            "[chat] P0-3 record_terminal(SpawnFailed) failed for client_message_id={}: {}",
-                            cid,
-                            term_err
-                        );
-                    }
-                }
-                if let Err(e2) = storage::runs::update_status(
-                    &run_id_for_terminal,
-                    RunStatus::Failed,
-                    Some(1),
-                    Some(e.clone()),
-                ) {
-                    log::warn!("[chat] failed to update status to Failed: {}", e2);
-                }
-                let _ = app_clone.emit(
-                    "chat-done",
-                    crate::models::ChatDone {
-                        ok: false,
-                        code: 1,
-                        error: None,
-                    },
-                );
-            }
+            Err(error) => fail_pipe_turn(&app, &run_id, client_message_id.as_deref(), &error),
         }
     });
-
     Ok(())
+}
+
+fn fail_pipe_turn(app: &tauri::AppHandle, id: &str, cid: Option<&str>, error: &str) {
+    if let Some(cid) = cid {
+        let reason = TerminalReason::SpawnFailed {
+            message: error.into(),
+        };
+        if let Err(e) = storage::run_journal::record_terminal(id, cid, reason) {
+            log::warn!("[chat] failed to record spawn failure for {cid}: {e}");
+        }
+    }
+    if let Err(e) = storage::runs::update_status(id, RunStatus::Failed, Some(1), Some(error.into()))
+    {
+        log::warn!("[chat] failed to update status to Failed: {e}");
+    }
+    app.state::<Arc<crate::web_server::broadcaster::BroadcastEmitter>>()
+        .persist_and_emit(
+            id,
+            &BusEvent::RunState {
+                run_id: id.into(),
+                state: "failed".into(),
+                exit_code: Some(1),
+                error: Some(error.into()),
+            },
+        );
+    let _ = app.emit(
+        "chat-done",
+        crate::models::ChatDone {
+            run_id: id.into(),
+            ok: false,
+            code: 1,
+            error: Some(error.into()),
+        },
+    );
 }
 
 /// Look up the persisted `tool_use_result` payload for a specific tool call.

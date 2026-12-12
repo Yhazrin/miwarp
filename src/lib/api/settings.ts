@@ -79,7 +79,9 @@ export async function updateAgentSettings(
   dbg("api", "updateAgentSettings", agent);
   const result = await invoke<AgentSettings>(CMD.update_agent_settings, { agent, patch });
   // Sync sidebar resume-gate cache with updated settings
-  import("$lib/stores/agent-settings-cache.svelte").then((m) => m.refreshAgentSettingsCache(agent));
+  import("$lib/stores/agent-settings-cache.svelte").then((m) =>
+    m.cacheAgentSettings(agent, result),
+  );
   return result;
 }
 
@@ -212,6 +214,8 @@ export interface DetectCliToolResult {
   version: string | null;
   install_method: string; // "npm" | "brew_cask" | "dmg" | "deb" | "rpm" | "appimage" | "msi" | "unknown"
   install_path: string | null;
+  latest_version?: string | null;
+  check_error?: string | null;
 }
 
 export async function detectCliTool(toolId: string): Promise<DetectCliToolResult> {

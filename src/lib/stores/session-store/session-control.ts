@@ -65,6 +65,7 @@ export interface SessionControlAPI {
 
   // Getters
   readonly useStreamSession: boolean;
+  readonly useChatTimeline: boolean;
   readonly sessionAlive: boolean;
   readonly isRunning: boolean;
   readonly isIdle: boolean;
@@ -103,6 +104,8 @@ export interface SessionControlAPI {
 
   // Connection controller
   _connection: {
+    readonly state: string;
+    readonly runId: string | null;
     beginReplay(runId: string): void;
     subscribeFromSeq(runId: string, seq: number): void;
     subscribeFromReplay(runId: string, events: BusEvent[]): void;
@@ -135,6 +138,7 @@ export async function loadRunImpl(
   // Reset state for new load
   store._setPhase("loading");
   store._clearContentState();
+  store._isLoadingReplay = true;
 
   if (xtermRef) {
     xtermRef.clear();
@@ -188,7 +192,9 @@ export async function loadRunImpl(
 
     // Determine phase from run status
     const st = store.run.status;
-    if (st === "running") {
+    if (st === "running" && !store.useStreamSession) {
+      store._setPhase("running");
+    } else if (st === "running") {
       // Health check: verify actor is actually alive for "running" runs.
       try {
         const status = await api.getSessionRuntimeStatus(id);
@@ -216,7 +222,7 @@ export async function loadRunImpl(
     // overwrite the phase we just set from run.status.
     const isTerminal = TERMINAL_PHASES.includes(store.phase);
 
-    if (store.useStreamSession) {
+    if (store.useChatTimeline) {
       let reducerMs = 0;
       let snapshotHit = false;
 
@@ -283,7 +289,8 @@ export async function loadRunImpl(
                 // If catchup revealed new activity, promote cached → idle.
                 if (store.phase === "cached") store._setPhase("idle");
               }
-            } else if (isIdleSnap) {
+            }
+            if (isIdleSnap) {
               store._connection.subscribeFromSeq(id, store._lastProcessedSeq);
             }
             // Terminal: no catchup needed, just subscribe for WS if applicable
@@ -329,7 +336,6 @@ export async function loadRunImpl(
         entries: store.timeline.length,
       });
     } else {
-      store._isLoadingReplay = false;
       // CLI mode: replay history in terminal
       const events = await api.getRunEvents(id);
       if (store._asyncLifecycle.isStale(gen)) {
@@ -347,6 +353,8 @@ export async function loadRunImpl(
         if (event.type === "user") {
           xtermRef.writeText(`\x1b[1;36m> ${text}\x1b[0m\r\n`);
           hasHistory = true;
+        } else if (event.type === "assistant") {
+          xtermRef.writeText(text + "\r\n");
         } else if (event.type === "system") {
           xtermRef.writeText(`\x1b[90m${text}\x1b[0m\r\n`);
         }
@@ -403,7 +411,10 @@ export async function startSessionImpl(
     try {
       const freshSettings = await api.getUserSettings();
       const freshPid = freshSettings.active_platform_id ?? "anthropic";
-      if (freshSettings.auth_mode === "api" || isKeyOptionalPlatform(freshPid)) {
+      if (
+        store.agent === "claude" &&
+        (freshSettings.auth_mode === "api" || isKeyOptionalPlatform(freshPid))
+      ) {
         if (freshPid !== store.platformId) {
           dbg("store", "startSession: refreshing platformId", {
             old: store.platformId,
@@ -452,7 +463,7 @@ export async function startSessionImpl(
       store.agent,
       store.model || undefined,
       store.remoteHostName || undefined,
-      store.platformId || undefined,
+      store.useStreamSession ? store.platformId || undefined : undefined,
       executionPath,
       creationMode,
       folderId,
@@ -461,13 +472,14 @@ export async function startSessionImpl(
     );
     store.run = run;
 
-    if (store.useStreamSession) {
-      // Optimistic user message
-      const optimisticId = store._pushOptimisticUser(prompt, attachments);
-      // Subscribe middleware BEFORE spawning so no bus-events are dropped.
+    // Both actor and structured pipe modes publish authoritative bus events.
+    if (store.useChatTimeline) {
       const mw = getEventMiddleware();
       mw.subscribeCurrent(run.id, store as unknown as Parameters<typeof mw.subscribeCurrent>[1]);
       store._connection.subscribeFresh(run.id);
+    }
+    if (store.useStreamSession) {
+      const optimisticId = store._pushOptimisticUser(prompt, attachments);
       dbg("store", "stream session start, run=", run.id);
       const backendAtt = mapAttachments(attachments) ?? undefined;
       try {
@@ -493,9 +505,14 @@ export async function startSessionImpl(
         store._startResponseTimeout(run.id);
       }
     } else {
-      // Codex pipe mode
       store._setPhase("running");
-      await api.sendChatMessage(run.id, prompt, attachments.length > 0 ? attachments : undefined);
+      await api.sendChatMessage(
+        run.id,
+        prompt,
+        attachments.length > 0 ? attachments : undefined,
+        store.model || undefined,
+        crypto.randomUUID(),
+      );
     }
 
     return run.id;
@@ -515,10 +532,16 @@ export async function sendMessageImpl(
   clientMessageId?: string | null,
 ): Promise<void> {
   if (!store.run) throw new Error("No active run — message cannot be sent");
+  if (store.phase === "loading" || store._isLoadingReplay) {
+    throw new Error("Session is still loading");
+  }
+  const runId = store.run.id;
+  const generation = store._asyncLifecycle.currentGeneration;
+  const isCurrent = () => store.run?.id === runId && !store._asyncLifecycle.isStale(generation);
   store.error = "";
   store._clearStreamingState(null);
   // Invalidate idle snapshot — user is sending a new message
-  snapshotCache.deleteSnapshot(store.run.id).catch((e) => dbgWarn("snapshot", "delete failed", e));
+  snapshotCache.deleteSnapshot(runId).catch((e) => dbgWarn("snapshot", "delete failed", e));
 
   try {
     if (store.useStreamSession && store.sessionAlive) {
@@ -526,27 +549,29 @@ export async function sendMessageImpl(
       const optimisticId = store._pushOptimisticUser(text, attachments);
       try {
         await api.sendSessionMessage(
-          store.run.id,
+          runId,
           text,
           mapAttachments(attachments) ?? undefined,
           clientMessageId,
         );
       } catch (sendErr) {
+        if (!isCurrent()) throw sendErr;
         store._removeOptimisticUser(optimisticId);
         // If the backend reports "Session not found", the session actor
         // died but the frontend hasn't received the bus event yet.
         const msg = String(sendErr);
         if (msg.includes("not found") || msg.includes("not_found")) {
-          dbg("store", "sendMessage: session actor gone, marking dead", { runId: store.run.id });
+          dbg("store", "sendMessage: session actor gone, marking dead", { runId: runId });
           store._setPhase("failed");
           throw new Error("session_dead: " + msg);
         }
         throw sendErr;
       }
+      if (!isCurrent()) return;
       if (store.isKnownSlashCommand(text)) {
         dbg("store", "skip response timeout for slash command", { cmd: text.split(" ")[0] });
       } else {
-        store._startResponseTimeout(store.run.id);
+        store._startResponseTimeout(runId);
       }
     } else if (store.useStreamSession && !store.sessionAlive) {
       // Stream session died — throw so the send coordinator can handle it.
@@ -554,14 +579,15 @@ export async function sendMessageImpl(
     } else {
       store._setPhase("running");
       await api.sendChatMessage(
-        store.run.id,
+        runId,
         text,
         attachments.length > 0 ? attachments : undefined,
-        undefined,
+        store.model || undefined,
         clientMessageId,
       );
     }
   } catch (e) {
+    if (!isCurrent()) throw e;
     store.error = String(e);
     // Pipe mode sets phase to "running" before the await; reset on failure
     if (!store.useStreamSession && store.phase === "running") {
@@ -594,23 +620,30 @@ export async function sendSilentCommandImpl(
 
 export async function interruptImpl(store: SessionControlAPI): Promise<void> {
   if (!store.run || !store.isRunning) return;
+  if (!store.useStreamSession) {
+    await stopImpl(store);
+    return;
+  }
   if (!store.sessionAlive) {
     // Phase shows running but session is not alive — force cleanup
     store._setPhase("stopped");
     store.run = { ...store.run, status: "stopped" };
     return;
   }
+  const target = store.run.id;
   try {
     dbg("store", "interrupt current turn");
-    await api.sendSessionControl(store.run.id, "interrupt");
+    await api.sendSessionControl(target, "interrupt");
   } catch (e) {
     // interrupt failed (timeout or actor dead) — kill process directly
+    if (store.run?.id !== target) return;
     dbg("store", "interrupt failed, killing process:", e);
     try {
-      await api.stopSession(store.run.id);
+      await api.stopSession(target);
     } catch (e) {
       dbgWarn("store", "stopSession also failed (session may already be dead)", e);
     }
+    if (store.run?.id !== target) return;
     store._setPhase("stopped");
     store.run = { ...store.run, status: "stopped" };
   }
@@ -620,10 +653,11 @@ export async function interruptImpl(store: SessionControlAPI): Promise<void> {
 
 export async function stopImpl(store: SessionControlAPI): Promise<void> {
   if (!store.run) return;
+  const target = store.run.id;
   store._stopping = true;
   store._clearResponseTimeout();
   try {
-    if (store.sessionAlive) {
+    if (store.useStreamSession && store.sessionAlive) {
       // Try graceful interrupt first if agent is currently running.
       // Skip during "spawning" — CLI hasn't initialized yet, interrupt would
       // wait for a control_response that may never come.
@@ -638,21 +672,23 @@ export async function stopImpl(store: SessionControlAPI): Promise<void> {
         }
       }
       try {
-        await api.stopSession(store.run.id);
+        await api.stopSession(target);
       } catch (e) {
         // Session may already be dead (process exited, actor cleaned up).
         // Force frontend state to stopped regardless.
         dbgWarn("store", "stopSession failed (forcing stopped):", e);
       }
     } else {
-      await api.stopRun(store.run.id);
+      await api.stopRun(target);
     }
   } catch (e) {
     dbgWarn("store", "stop failed:", e);
   } finally {
     // Always clean up frontend state, even if backend calls failed.
-    store._setPhase("stopped");
-    store.run = { ...store.run!, status: "stopped" };
+    if (store.run?.id === target) {
+      store._setPhase("stopped");
+      store.run = { ...store.run, status: "stopped" };
+    }
     store._stopping = false;
   }
 }
@@ -669,9 +705,17 @@ export async function resumeSessionImpl(
   const loadGen = store._asyncLifecycle.beginResume();
   if (loadGen === null) return null;
 
+  let optimisticId: string | undefined;
   try {
     let run = await api.getRun(runId);
-    if (store._asyncLifecycle.isStale(loadGen)) return runId;
+    if (store._asyncLifecycle.isStale(loadGen)) return null;
+
+    const reuseTimeline =
+      store.run?.id === runId &&
+      store._connection.runId === runId &&
+      store._connection.state === "live" &&
+      !store._isLoadingReplay &&
+      mode !== "fork";
 
     let metaActive = ACTIVE_PHASES.includes(run.status as SessionPhase);
     if (metaActive && mode !== "fork") {
@@ -689,6 +733,7 @@ export async function resumeSessionImpl(
       } catch (e) {
         dbgWarn("store", "resumeSession: stop attempt failed:", e);
       }
+      if (store._asyncLifecycle.isStale(loadGen)) return null;
       if (metaActive) {
         // Still running after stop attempt — genuinely active, can't resume
         throw new Error(t("session_stillRunning"));
@@ -706,31 +751,31 @@ export async function resumeSessionImpl(
     let snapshotBody: string | null = null;
     let busEvents: BusEvent[] = [];
 
-    if (isStream) {
+    if (isStream && !reuseTimeline) {
       try {
         snapshotBody = await snapshotCache.readSnapshot(runId, run.status);
       } catch {
         /* IDB unavailable */
       }
-      if (store._asyncLifecycle.isStale(loadGen)) return runId;
+      if (store._asyncLifecycle.isStale(loadGen)) return null;
       if (!snapshotBody) {
         busEvents = await api.getBusEvents(runId);
-        if (store._asyncLifecycle.isStale(loadGen)) return runId;
+        if (store._asyncLifecycle.isStale(loadGen)) return null;
         dbg("store", "resumeSession: fetched", busEvents.length, "bus events for replay");
       }
     }
 
     // ★ Phase 2: switch logical ownership before mutating visible state
-    store._connection.beginReplay(runId);
+    if (!reuseTimeline) store._connection.beginReplay(runId);
     store.run = run;
     store.agent = run.agent;
     store.platformId = run.platform_id ?? null;
-    store._clearContentState();
+    if (!reuseTimeline) store._clearContentState();
 
     // ★ Phase 3: apply snapshot or events + force invalidate
     let reducerMs = 0;
     let snapshotHit = false;
-    if (isStream) {
+    if (isStream && !reuseTimeline) {
       if (snapshotBody && store._tryApplySnapshot(snapshotBody)) {
         snapshotHit = true;
         store._connection.subscribeFromSeq(runId, store._lastProcessedSeq);
@@ -738,21 +783,22 @@ export async function resumeSessionImpl(
         // Fallback: snapshot corrupted → re-fetch events if needed
         if (!busEvents.length && snapshotBody) {
           busEvents = await api.getBusEvents(runId);
-          if (store._asyncLifecycle.isStale(loadGen)) return runId;
+          if (store._asyncLifecycle.isStale(loadGen)) return null;
         }
         if (busEvents.length > 0) {
           const ms = await store.applyEventBatchAsync(busEvents, {
             replayOnly: true,
             isStale: store._asyncLifecycle.stalePredicate(loadGen),
           });
-          if (ms === null) return runId;
+          if (ms === null) return null;
           reducerMs = ms;
         }
         // Always subscribe — even empty history needs real-time events
         store._connection.subscribeFromReplay(runId, busEvents);
       }
-
-      // Resume makes session go live → old snapshot is always stale
+    }
+    if (isStream) {
+      // Resume invalidates snapshots even when the visible timeline is reused.
       snapshotCache.deleteSnapshot(runId).catch((e) => dbgWarn("snapshot", "delete failed", e));
     }
 
@@ -771,7 +817,7 @@ export async function resumeSessionImpl(
 
     // Optimistic user message: add AFTER replay so it appears at the end of timeline.
     if (initialMessage) {
-      store._pushOptimisticUser(initialMessage, attachments ?? undefined);
+      optimisticId = store._pushOptimisticUser(initialMessage, attachments ?? undefined);
     }
 
     // Explicitly set phase — replay didn't touch it
@@ -801,6 +847,7 @@ export async function resumeSessionImpl(
         run.platform_id ?? undefined,
       );
     }
+    if (store._asyncLifecycle.isStale(loadGen)) return null;
     // Bus events via applyEvent (live) will transition phase:
     // - With message: spawning → running → idle (from CLI result)
     // - Without message: spawning → idle (synthetic, waiting for user input)
@@ -822,6 +869,7 @@ export async function resumeSessionImpl(
     return targetRunId;
   } catch (e) {
     if (store._asyncLifecycle.isStale(loadGen)) return null;
+    if (optimisticId) store._removeOptimisticUser(optimisticId);
     store.error = String(e);
     store._setPhase("failed");
     dbgWarn("store", "resumeSession failed:", e);

@@ -154,7 +154,10 @@ pub fn save_meta(meta: &RunMeta) -> Result<(), String> {
     }
     for attempt in 0..3u8 {
         match fs::rename(&tmp, &path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                super::run_index::invalidate_cache();
+                return Ok(());
+            }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
                 log::debug!(
                     "[storage/runs] save_meta rename PermissionDenied, retry {}",
@@ -404,18 +407,18 @@ pub fn list_runs_since(since: &str) -> Vec<TaskRun> {
 
             // Check mtime — skip runs unchanged since the last sync
             if let Ok(meta_mtime) = meta_path.metadata().and_then(|m| m.modified()) {
-                let mtime_secs = meta_mtime
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                if mtime_secs <= since_dt.timestamp() {
+                if chrono::DateTime::<chrono::Utc>::from(meta_mtime) < since_dt {
                     continue;
                 }
             }
 
             if let Ok(content) = fs::read_to_string(&meta_path) {
                 if let Ok(meta) = serde_json::from_str::<RunMeta>(&content) {
-                    // Include deleted runs so frontend can sync removals
+                    // Tombstones need only the id and deleted_at, never a log scan.
+                    if meta.deleted_at.is_some() {
+                        runs.push(meta.to_task_run(None, None, None));
+                        continue;
+                    }
                     let events_path = entry.path().join("events.jsonl");
                     let (last_activity, msg_count, last_preview) = summarize_events(&events_path);
                     runs.push(meta.to_task_run(last_activity, Some(msg_count), last_preview));
@@ -429,91 +432,66 @@ pub fn list_runs_since(since: &str) -> Vec<TaskRun> {
 }
 
 fn summarize_events(events_path: &std::path::Path) -> (Option<String>, u32, Option<String>) {
-    if !events_path.exists() {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = fs::File::open(events_path) else {
         return (None, 0, None);
-    }
-    let content = match fs::read_to_string(events_path) {
-        Ok(c) => c,
-        Err(_) => return (None, 0, None),
     };
-
-    // Single pass: count messages + keep last 5 non-empty lines via circular buffer.
-    let mut msg_count: u32 = 0;
-    let mut tail: [&str; 5] = [""; 5];
-    let mut tail_idx: usize = 0;
-    let mut tail_count: usize = 0;
-
-    for line in content.lines() {
+    // Keep only the latest row and latest message, even when a turn ends
+    // with many system/usage rows. Reuse the input buffer across tokens.
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::new();
+    let mut last = String::new();
+    let mut message = String::new();
+    let mut count = 0;
+    loop {
+        buf.clear();
+        if !matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        // Cheap substring check for msg_count (no JSON parse)
-        if line.contains("\"user_message\"")
-            || line.contains("\"message_complete\"")
-            || line.contains("\"type\":\"user\"")
-            || line.contains("\"type\":\"assistant\"")
+        last.clear();
+        last.push_str(line);
+        if !line.contains("\"on_bus\":true")
+            && (line.contains("\"user_message\"")
+                || line.contains("\"message_complete\"")
+                || line.contains("\"type\":\"user\"")
+                || line.contains("\"type\":\"assistant\""))
         {
-            msg_count += 1;
-        }
-        // Circular buffer for last 5 lines
-        tail[tail_idx % 5] = line;
-        tail_idx += 1;
-        if tail_count < 5 {
-            tail_count += 1;
+            count += 1;
+            message.clear();
+            message.push_str(line);
         }
     }
-
-    // Parse only the last few lines for timestamp + preview
-    let mut last_ts: Option<String> = None;
-    let mut last_preview: Option<String> = None;
-    let start = if tail_count < 5 { 0 } else { tail_idx % 5 };
-    for i in 0..tail_count {
-        let line = tail[(start + i) % 5];
-        if let Ok(event) = serde_json::from_str::<serde_json::Value>(line) {
-            if event.get("_bus").and_then(|v| v.as_bool()).unwrap_or(false) {
-                if let Some(ts) = event.get("ts").and_then(|v| v.as_str()) {
-                    last_ts = Some(ts.to_string());
-                }
-                if let Some(inner) = event.get("event") {
-                    let inner_type = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if inner_type == "user_message" || inner_type == "message_complete" {
-                        if let Some(text) = inner.get("text").and_then(|t| t.as_str()) {
-                            last_preview = Some(truncate_preview(text));
-                        }
-                    }
-                }
-            } else {
-                if let Some(ts) = event.get("timestamp").and_then(|v| v.as_str()) {
-                    last_ts = Some(ts.to_string());
-                }
-                let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if event_type == "user" || event_type == "assistant" {
-                    if let Some(text) = event
-                        .get("payload")
-                        .and_then(|p| p.get("text"))
-                        .and_then(|t| t.as_str())
-                    {
-                        last_preview = Some(truncate_preview(text));
-                    }
-                }
-            }
-        }
-    }
-
-    (last_ts, msg_count, last_preview)
+    let timestamp = serde_json::from_str::<serde_json::Value>(&last)
+        .ok()
+        .and_then(|row| {
+            row.get("ts")
+                .or_else(|| row.get("timestamp"))?
+                .as_str()
+                .map(str::to_owned)
+        });
+    let preview = serde_json::from_str::<serde_json::Value>(&message)
+        .ok()
+        .and_then(|row| {
+            row.get("event")
+                .or_else(|| row.get("payload"))?
+                .get("text")?
+                .as_str()
+                .map(truncate_preview)
+        });
+    (timestamp, count, preview)
 }
 
 fn truncate_preview(text: &str) -> String {
-    if text.chars().count() > 100 {
-        let end = text
-            .char_indices()
-            .nth(100)
-            .map(|(i, _)| i)
-            .unwrap_or(text.len());
-        format!("{}...", &text[..end])
-    } else {
-        text.to_string()
+    match text.char_indices().nth(100) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -687,16 +665,9 @@ pub fn hard_delete_runs(ids: &[String]) -> Result<u32, String> {
     let mut count = 0u32;
     for meta in &metas {
         let dir = super::run_dir(&meta.id);
-        if dir.exists() {
-            if let Err(e) = fs::remove_dir_all(&dir) {
-                log::warn!(
-                    "[storage/runs] hard_delete: failed to remove dir for {}: {}",
-                    meta.id,
-                    e
-                );
-                // Continue with other deletions rather than aborting
-            }
-        }
+        fs::remove_dir_all(&dir)
+            .map_err(|error| format!("Failed to delete run {}: {error}", meta.id))?;
+        super::run_index::invalidate_cache();
         count += 1;
     }
 

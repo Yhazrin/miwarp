@@ -117,9 +117,8 @@ export function initLifecycleHandlers(ctx: LifecycleHandlerContext): void {
     }
     const activePid = loadedSettings.active_platform_id ?? "anthropic";
     if (
-      !store.platformId ||
-      loadedSettings.auth_mode === "api" ||
-      isKeyOptionalPlatform(activePid)
+      store.agent === "claude" &&
+      (!store.platformId || loadedSettings.auth_mode === "api" || isKeyOptionalPlatform(activePid))
     ) {
       store.platformId =
         loadedSettings.auth_mode === "api" || isKeyOptionalPlatform(activePid)
@@ -127,7 +126,7 @@ export function initLifecycleHandlers(ctx: LifecycleHandlerContext): void {
           : "anthropic";
     }
     const runId = getRunId();
-    if (!store.model && !runId && store.phase !== "loading") {
+    if (store.agent === "claude" && !store.model && !runId && store.phase !== "loading") {
       const initCred = findCredential(
         loadedSettings.platform_credentials ?? [],
         store.platformId ?? "",
@@ -273,7 +272,8 @@ export function initLifecycleHandlers(ctx: LifecycleHandlerContext): void {
     }
     let selfHealDone = false;
     let selfHealInFlight = false;
-    loadCliInfo().then(() => {
+    loadCliInfo(false, store.agent).then(() => {
+      if (store.agent !== "claude") return;
       const currentSettings = getSettings();
       // Self-heal: detect and fix contaminated default_model
       if (currentSettings?.default_model && !selfHealDone && !selfHealInFlight) {
@@ -431,9 +431,11 @@ export function initLifecycleHandlers(ctx: LifecycleHandlerContext): void {
 
     middleware.setPipeHandler({
       onDelta(delta) {
+        if (delta.run_id !== store.run?.id || store.useChatTimeline) return;
         store.handleChatDelta(delta.text, getXtermRef());
       },
       onDone(done) {
+        if (done.run_id !== store.run?.id || store.useChatTimeline) return;
         store.handleChatDone(done);
       },
     });

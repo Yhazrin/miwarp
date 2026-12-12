@@ -1,6 +1,6 @@
-use crate::models::{now_iso, BusEvent, RunEvent, RunEventType};
-use std::fs::{self, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use crate::models::{BusEvent, RunEvent};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 /// Event types the frontend reducer actually handles during replay.
 /// "raw" events (CLI stream data) are 90%+ of the file but the frontend drops them,
@@ -50,95 +50,54 @@ pub fn events_path(run_id: &str) -> std::path::PathBuf {
     super::super::run_dir(run_id).join("events.jsonl")
 }
 
-pub fn next_seq(run_id: &str) -> u64 {
-    let path = events_path(run_id);
-    let file = match fs::File::open(&path) {
-        Ok(f) => f,
-        Err(_) => return 1,
-    };
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if file_len == 0 {
-        return 1;
+/// Read the smallest suffix containing a complete numbered record. A single
+/// command output can exceed 4 KiB; the first line of a suffix may start in
+/// the middle of a UTF-8 scalar. Never treat that fragment as a new log.
+pub(super) fn recover_cursor(file: &mut fs::File) -> std::io::Result<(u64, bool)> {
+    #[derive(serde::Deserialize)]
+    struct Cursor {
+        seq: u64,
     }
 
-    let mut reader = BufReader::new(file);
-    if file_len > 4096 {
-        let _ = reader.seek(SeekFrom::End(-4096));
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok((1, false));
     }
-
-    // Use read_to_end + from_utf8_lossy to handle potential mid-character seek
-    let mut buf = Vec::new();
-    if reader.read_to_end(&mut buf).is_err() {
-        return 1;
+    let mut width = 4096u64.min(len);
+    let mut tail = Vec::new();
+    loop {
+        let start = len - width;
+        file.seek(SeekFrom::Start(start))?;
+        tail.resize(width as usize, 0);
+        file.read_exact(&mut tail)?;
+        let needs_separator = tail.last() != Some(&b'\n');
+        let rows = tail.split(|&b| b == b'\n').skip(usize::from(start > 0));
+        let max = rows
+            .filter_map(|row| serde_json::from_slice::<Cursor>(row).ok())
+            .map(|cursor| cursor.seq)
+            .max();
+        if let Some(seq) = max {
+            let next = seq
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("event sequence exhausted"))?;
+            return Ok((next, needs_separator));
+        }
+        if start == 0 {
+            return Ok((1, needs_separator));
+        }
+        width = (width * 2).min(len);
     }
-    let tail = String::from_utf8_lossy(&buf);
-
-    // Skip first (potentially partial) line if we seeked into the middle
-    let lines_str = if file_len > 4096 {
-        tail.split_once('\n').map(|(_, rest)| rest).unwrap_or(&tail)
-    } else {
-        &tail
-    };
-
-    let max_seq = lines_str
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter_map(|v| v.get("seq").and_then(|s| s.as_u64()))
-        .max()
-        .unwrap_or(0);
-    max_seq + 1
-}
-
-pub fn append_event(
-    run_id: &str,
-    event_type: RunEventType,
-    payload: serde_json::Value,
-) -> Result<RunEvent, String> {
-    log::trace!(
-        "[storage/events] append_event: run_id={}, type={:?}",
-        run_id,
-        event_type
-    );
-    let dir = super::super::run_dir(run_id);
-    super::super::ensure_dir(&dir).map_err(|e| e.to_string())?;
-
-    let event = RunEvent {
-        id: uuid::Uuid::new_v4().to_string()[..12].to_string(),
-        task_id: run_id.to_string(),
-        seq: next_seq(run_id),
-        event_type,
-        payload,
-        timestamp: now_iso(),
-    };
-
-    let path = events_path(run_id);
-    let line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    writeln!(file, "{}", line).map_err(|e| e.to_string())?;
-
-    Ok(event)
 }
 
 pub fn list_events(run_id: &str, since_seq: u64) -> Vec<RunEvent> {
-    let path = events_path(run_id);
-    if !path.exists() {
+    let Ok(file) = fs::File::open(events_path(run_id)) else {
         return vec![];
-    }
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return vec![],
     };
-
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<RunEvent>(l).ok())
-        .filter(|e| e.seq > since_seq)
+    BufReader::with_capacity(64 * 1024, file)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|row| serde_json::from_slice::<RunEvent>(&row).ok())
+        .filter(|event| event.seq > since_seq)
         .collect()
 }
 
@@ -164,7 +123,7 @@ pub(super) fn sync_events_dir(path: &std::path::Path) -> Result<(), String> {
 
 /// Returns `true` for events that must survive a crash — terminal state,
 /// permission gates, and user messages. These get an immediate fsync;
-/// all other events are buffered and group-committed.
+/// other writes are immediately visible and synced by the next durable event.
 pub fn is_durable_event(event: &BusEvent) -> bool {
     matches!(
         event,
@@ -177,10 +136,10 @@ pub fn is_durable_event(event: &BusEvent) -> bool {
     )
 }
 
-/// Per-run writer state: monotonic seq counter + persistent BufWriter.
+/// Per-run writer state: a single cursor for both pipe and bus records.
 /// Held under a single Mutex per run_id so seq allocation and file write
 /// are atomic without re-opening the file on every event.
 pub(super) struct RunWriter {
     pub(super) next_seq: u64,
-    pub(super) writer: BufWriter<std::fs::File>,
+    pub(super) file: fs::File,
 }

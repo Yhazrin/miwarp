@@ -188,22 +188,26 @@ export function createScrollNavigation(ctx: ScrollNavigationContext) {
       if (gen !== progressiveGen) return;
 
       if (store.mcpServers.length > 0) {
-        try {
-          const disabledNames = await api.getDisabledMcpServers();
-          if (gen !== progressiveGen) return;
-          if (disabledNames.length > 0) {
-            const disabledSet = new Set(disabledNames);
-            const patched = store.mcpServers.map((s) =>
-              disabledSet.has(s.name) && s.status !== "disabled" ? { ...s, status: "disabled" } : s,
-            );
-            if (patched.some((s, i) => s !== store.mcpServers[i])) {
-              store.updateMcpServers(patched);
-              dbg("chat", "patched MCP disabled state", { disabledNames });
+        void api
+          .getDisabledMcpServers()
+          .then((disabledNames) => {
+            if (gen !== progressiveGen) return;
+            if (disabledNames.length > 0) {
+              const disabledSet = new Set(disabledNames);
+              const patched = store.mcpServers.map((s) =>
+                disabledSet.has(s.name) && s.status !== "disabled"
+                  ? { ...s, status: "disabled" }
+                  : s,
+              );
+              if (patched.some((s, i) => s !== store.mcpServers[i])) {
+                store.updateMcpServers(patched);
+                dbg("chat", "patched MCP disabled state", { disabledNames });
+              }
             }
-          }
-        } catch {
-          // non-critical
-        }
+          })
+          .catch(() => {
+            // Auxiliary MCP state must not delay the first usable chat frame.
+          });
       }
 
       if (gen !== progressiveGen) return;
@@ -235,8 +239,6 @@ export function createScrollNavigation(ctx: ScrollNavigationContext) {
       if (gen === progressiveGen) {
         setLoadingRunId(null);
         if (scrollTo) setScrollToInFlight(false);
-      } else if (scrollTo) {
-        setScrollToInFlight(false);
       }
     }
   }

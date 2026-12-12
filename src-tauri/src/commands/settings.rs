@@ -39,12 +39,16 @@ pub async fn update_user_settings(
     live_token: tauri::State<'_, crate::SharedLiveToken>,
 ) -> Result<UserSettings, String> {
     log::debug!("[settings] update_user_settings");
+    let updates_window_effect = patch.get("native_window_glass_enabled").is_some()
+        || patch.get("native_window_glass_material").is_some();
     let result =
         update_user_settings_with_rotation(patch, &token_ver, &shutdown, &live_token).await?;
     // v1.0.6 follow-up: re-apply native window blur when the user toggles
     // the glass effect. The dispatch.rs WS path is a no-op for the visual
     // (only the desktop process owns the window), so we handle it here.
-    crate::window_effect::apply_for_setting(&app);
+    if updates_window_effect {
+        crate::window_effect::apply_for_setting(&app);
+    }
     Ok(result)
 }
 
@@ -59,6 +63,7 @@ pub fn get_agent_settings(agent: String) -> AgentSettings {
 /// rotate the live token state so stale clients can no longer authenticate.
 #[tauri::command]
 pub async fn reset_user_settings(
+    app: tauri::AppHandle,
     token_ver: tauri::State<'_, crate::SharedTokenVersion>,
     shutdown: tauri::State<'_, crate::WsShutdownSender>,
     live_token: tauri::State<'_, crate::SharedLiveToken>,
@@ -73,6 +78,7 @@ pub async fn reset_user_settings(
         token_ver.fetch_add(1, Ordering::Relaxed);
         let _ = shutdown.send(());
     }
+    crate::window_effect::apply_for_setting(&app);
     Ok(new_settings)
 }
 
@@ -101,11 +107,14 @@ pub fn update_agent_settings(
 /// Detect MiMo-Code availability and version.
 /// Returns (available, binary_path, version).
 #[tauri::command]
-pub fn detect_mimo_runtime() -> Result<(bool, String, Option<String>), String> {
+pub async fn detect_mimo_runtime() -> Result<(bool, String, Option<String>), String> {
     use crate::agent::runtime::{detect_mimo_version, resolve_mimo_binary};
 
-    let binary = resolve_mimo_binary();
-    let version = detect_mimo_version(&binary);
-    let available = version.is_some();
-    Ok((available, binary, version))
+    tokio::task::spawn_blocking(|| {
+        let binary = resolve_mimo_binary();
+        let version = detect_mimo_version(&binary);
+        (version.is_some(), binary, version)
+    })
+    .await
+    .map_err(|error| error.to_string())
 }

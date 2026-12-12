@@ -144,6 +144,12 @@ pub struct CliModelInfo {
     pub supported_effort_levels: Option<Vec<String>>,
     #[serde(
         default,
+        rename = "defaultEffort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_effort: Option<String>,
+    #[serde(
+        default,
         rename = "supportsAdaptiveThinking",
         skip_serializing_if = "Option::is_none"
     )]
@@ -179,7 +185,7 @@ pub struct CliInfo {
     #[serde(default)]
     pub available_output_styles: Vec<String>,
     pub account: Option<CliAccount>,
-    /// The model currently selected in Claude Code (from ~/.claude/settings.json)
+    /// Current Claude selection or the default reported by the Codex catalog.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_model: Option<String>,
     pub fetched_at: String,

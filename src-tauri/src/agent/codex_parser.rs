@@ -25,7 +25,11 @@ pub fn extract_codex_delta(payload: &Value) -> Option<String> {
                 "command_execution" => {
                     // Show command + output in terminal
                     let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    let output = item.get("output").and_then(|v| v.as_str()).unwrap_or("");
+                    let output = item
+                        .get("aggregated_output")
+                        .or_else(|| item.get("output"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     if !cmd.is_empty() {
                         return Some(format!("$ {}\n{}", cmd, output));
                     }

@@ -27,6 +27,7 @@ import {
   type TurnUsage,
   ACTIVE_PHASES,
   SESSION_ALIVE_PHASES,
+  TERMINAL_PHASES,
 } from "../types";
 import type { ReduceCtx } from "../reducers/types";
 import { getCliCommands } from "../cli-info.svelte";
@@ -290,7 +291,8 @@ export class SessionStore extends SessionStoreTimelineOperations {
   /** Async load / resume / fork / reload generation and mount lifetime. */
   private _asyncLifecycle = new SessionAsyncLifecycleCoordinator();
   /** True while loadRun is replaying events — suppresses isThinking flash on session switch. */
-  private _isLoadingReplay = false;
+  private _isLoadingReplay = $state(false);
+  private _duringReplay: BusEvent[] = [];
 
   /**
    * Transport controller — owns phase transitions, spawn/response timeouts
@@ -415,8 +417,17 @@ export class SessionStore extends SessionStoreTimelineOperations {
   }
 
   get canSend(): boolean {
+    if (this.run && !this.useStreamSession && TERMINAL_PHASES.includes(this.phase)) {
+      return !this.isLoading;
+    }
     // v1.0.6: cached/stale_cached sessions can accept input — send triggers lazy resume
-    return ["empty", "ready", "idle", "cached", "stale_cached"].includes(this.phase);
+    return (
+      !this.isLoading && ["empty", "ready", "idle", "cached", "stale_cached"].includes(this.phase)
+    );
+  }
+
+  get isLoading(): boolean {
+    return this.phase === "loading" || this._isLoadingReplay;
   }
 
   get activeToolName(): string {
@@ -588,6 +599,12 @@ export class SessionStore extends SessionStoreTimelineOperations {
     return usesStreamSession(this.agent);
   }
 
+  /** Presentation and process lifetime are independent. Pipe turns can
+   * produce structured chat without owning a persistent session actor. */
+  get useChatTimeline(): boolean {
+    return this.useStreamSession || this.agent === "codex" || this.agent === "opencode";
+  }
+
   /** Per-agent UI feature flags. */
   get features(): AgentFeatures {
     return getAgentFeatures(this.agent);
@@ -656,6 +673,10 @@ export class SessionStore extends SessionStoreTimelineOperations {
 
   /** Apply a single live bus event (mutates $state directly). */
   applyEvent(ev: BusEvent): void {
+    if (this._isLoadingReplay) {
+      this._duringReplay.push(ev);
+      return;
+    }
     applyEventImpl(this as unknown as Parameters<typeof applyEventImpl>[0], ev);
   }
 
@@ -680,6 +701,10 @@ export class SessionStore extends SessionStoreTimelineOperations {
    *  Returns elapsed milliseconds. Synchronous — for chunked replay use
    *  `applyEventBatchAsync` which yields between chunks. */
   applyEventBatch(events: BusEvent[], opts?: { replayOnly?: boolean }): number {
+    if (this._isLoadingReplay && !opts?.replayOnly) {
+      for (const event of events) this._duringReplay.push(event);
+      return 0;
+    }
     return applyEventBatchImpl(
       this as unknown as Parameters<typeof applyEventBatchImpl>[0],
       events,
@@ -703,7 +728,7 @@ export class SessionStore extends SessionStoreTimelineOperations {
 
   /**
    * Offline replay for split-pane inactive snapshots. Does not mutate live
-   * session state — uses an isolated reducer ctx with a temporary `run`.
+   * session state — replay also touches fields outside the reducer context.
    */
   buildSnapshotFromEvents(
     run: import("$lib/types").TaskRun,
@@ -714,7 +739,7 @@ export class SessionStore extends SessionStoreTimelineOperations {
     turnUsages: TurnUsage[];
   } {
     return buildSnapshotFromEventsImpl(
-      this as unknown as Parameters<typeof buildSnapshotFromEventsImpl>[0],
+      new SessionStore() as unknown as Parameters<typeof buildSnapshotFromEventsImpl>[0],
       run,
       events,
     );
@@ -781,6 +806,8 @@ export class SessionStore extends SessionStoreTimelineOperations {
 
   /** Clear all content/display state fields. Does not touch phase, run, or agent. */
   private _clearContentState(): void {
+    this._duringReplay = [];
+    this._needsIdleHealthCheck = false;
     this.timeline = [];
     this.streamingText = "";
     this.thinkingText = "";
@@ -933,7 +960,14 @@ export class SessionStore extends SessionStoreTimelineOperations {
     id: string,
     xtermRef?: { clear(): void; writeText(s: string): void },
   ): Promise<void> {
-    return loadRunImpl(this as unknown as Parameters<typeof loadRunImpl>[0], id, xtermRef);
+    await loadRunImpl(this as unknown as Parameters<typeof loadRunImpl>[0], id, xtermRef);
+    if (!this._isLoadingReplay && this.run?.id === id && this._duringReplay.length) {
+      const pending = this._duringReplay;
+      this._duringReplay = [];
+      // History may already contain the beginning of this frame. The common
+      // reducer checks its cursor before applying the remaining live events.
+      this.applyEventBatch(pending.filter((ev) => "run_id" in ev && ev.run_id === id));
+    }
   }
 
   /** Create a new run and start the session. Returns the run ID.

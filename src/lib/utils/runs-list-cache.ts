@@ -28,7 +28,7 @@ const STORE_NAME = "runs";
 /** Bump when the TaskRun shape changes incompatibly. */
 const RUNS_LIST_VERSION = 1;
 
-/** Soft cap; older runs get evicted when exceeded (LRU by updatedAt). */
+/** Retain the most recent sessions by start time, independent of insertion order. */
 const MAX_ENTRIES = 500;
 
 interface RunListEntry {
@@ -83,7 +83,7 @@ export async function readRunsListCache(): Promise<TaskRun[]> {
       req.onsuccess = () => resolve(req.result as RunListEntry[]);
       req.onerror = () => reject(req.error);
     });
-    const valid = records.filter((r) => r.version === RUNS_LIST_VERSION);
+    const valid = records.filter((r) => r.version === RUNS_LIST_VERSION && !r.run.deleted_at);
     const runs = valid
       .map((r) => r.run)
       .sort((a, b) => (b.started_at ?? "").localeCompare(a.started_at ?? ""));
@@ -95,89 +95,74 @@ export async function readRunsListCache(): Promise<TaskRun[]> {
   }
 }
 
-/**
- * Write the full runs list (replaces prior contents).
- * Used right after a successful `listRuns()` IPC — the source of truth
- * for the cache. Background incremental updates should use
- * `mergeRunsIntoCache()` instead.
- */
-export async function writeRunsListCache(runs: TaskRun[]): Promise<void> {
+/** Full writes, deltas and tombstones commit in one IDB transaction. */
+async function updateCache(
+  runs: TaskRun[],
+  replace: boolean,
+  remove: readonly string[] = [],
+): Promise<void> {
   try {
     const db = await getDb();
-    const now = Date.now();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
       const store = tx.objectStore(STORE_NAME);
-      store.clear();
+      if (replace) store.clear();
+      for (const id of remove) store.delete(id);
       for (const run of runs) {
-        if (!run?.id) continue;
-        const entry: RunListEntry = {
-          runId: run.id,
-          run,
-          updatedAt: now,
-          version: RUNS_LIST_VERSION,
+        if (!run.id) continue;
+        if (run.deleted_at) {
+          store.delete(run.id);
+        } else {
+          const entry: RunListEntry = {
+            runId: run.id,
+            run,
+            updatedAt: Date.parse(run.started_at) || 0,
+            version: RUNS_LIST_VERSION,
+          };
+          store.put(entry);
+        }
+      }
+      if (!replace && runs.length) {
+        const count = store.count();
+        count.onsuccess = () => {
+          let excess = count.result - MAX_ENTRIES;
+          if (excess <= 0) return;
+          const oldest = store.index("updatedAt").openCursor();
+          oldest.onsuccess = () => {
+            const cursor = oldest.result;
+            if (!cursor) return;
+            cursor.delete();
+            if (--excess > 0) cursor.continue();
+          };
         };
-        store.put(entry);
       }
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
-    dbg("runsList", "write", { count: runs.length });
-    await evictIfNeeded();
-  } catch (err) {
-    dbgWarn("runsList", "write:error", err);
+  } catch (error) {
+    dbgWarn("runsList", "write failed", error);
   }
 }
 
-/**
- * Merge a partial set of runs (e.g. from `listRunsSince`) into the cache.
- * Existing rows are overwritten with the new payload; runs not in `runs`
- * are untouched (callers must invoke `removeRunFromCache` for deletions).
- */
+export function writeRunsListCache(runs: TaskRun[]): Promise<void> {
+  const live = runs.filter((r) => !r.deleted_at);
+  if (live.length > MAX_ENTRIES) {
+    live.sort((a, b) => b.started_at.localeCompare(a.started_at));
+    live.length = MAX_ENTRIES;
+  }
+  return updateCache(live, true);
+}
+
 export async function mergeRunsIntoCache(runs: TaskRun[]): Promise<void> {
-  if (runs.length === 0) return;
-  try {
-    const db = await getDb();
-    const now = Date.now();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      for (const run of runs) {
-        if (!run?.id) continue;
-        const entry: RunListEntry = {
-          runId: run.id,
-          run,
-          updatedAt: now,
-          version: RUNS_LIST_VERSION,
-        };
-        store.put(entry);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    dbg("runsList", "merge", { count: runs.length });
-    await evictIfNeeded();
-  } catch (err) {
-    dbgWarn("runsList", "merge:error", err);
-  }
+  if (runs.length) await updateCache(runs, false);
 }
 
-/** Remove a single run from the cache (e.g. after user deletes it). */
+export function removeRunsFromCache(ids: readonly string[]): Promise<void> {
+  return updateCache([], false, ids);
+}
+
 export async function removeRunFromCache(runId: string): Promise<void> {
-  if (!runId) return;
-  try {
-    const db = await getDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.delete(runId);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
-    dbg("runsList", "remove", { runId });
-  } catch (err) {
-    dbgWarn("runsList", "remove:error", err);
-  }
+  if (runId) await removeRunsFromCache([runId]);
 }
 
 /** Clear the entire cache (e.g. on logout / corruption). */
@@ -194,40 +179,6 @@ export async function clearRunsListCache(): Promise<void> {
     dbg("runsList", "clear");
   } catch (err) {
     dbgWarn("runsList", "clear:error", err);
-  }
-}
-
-async function evictIfNeeded(): Promise<void> {
-  try {
-    const db = await getDb();
-    const count: number = await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readonly");
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.count();
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    if (count <= MAX_ENTRIES) return;
-    const toEvict = count - MAX_ENTRIES;
-    let evicted = 0;
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const cursorReq = store.index("updatedAt").openCursor();
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor && evicted < toEvict) {
-          cursor.delete();
-          evicted++;
-          cursor.continue();
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    if (evicted > 0) dbg("runsList", "evict", { count, evicted });
-  } catch (err) {
-    dbgWarn("runsList", "evict:error", err);
   }
 }
 

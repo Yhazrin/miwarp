@@ -101,7 +101,15 @@ const VALID_TRANSITIONS: Record<SessionPhase, Set<SessionPhase>> = {
   spawning: new Set(["running", "failed", "stopped", "idle", "empty", "loading"]),
   running: new Set(["idle", "completed", "failed", "stopped", "empty", "loading"]),
   idle: new Set(["running", "spawning", "completed", "failed", "stopped", "empty", "loading"]),
-  completed: new Set(["empty", "loading", "spawning", "ready", "cached", "stale_cached"]),
+  completed: new Set([
+    "empty",
+    "loading",
+    "spawning",
+    "running",
+    "ready",
+    "cached",
+    "stale_cached",
+  ]),
   failed: new Set(["empty", "loading", "spawning", "ready", "running", "cached", "stale_cached"]),
   // Allow running/idle after stopped when a replacement actor resumes the same run
   // (old actor teardown may emit stopped just before spawning on the wire).

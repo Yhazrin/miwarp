@@ -126,17 +126,10 @@ impl RuntimeConfig {
 /// 2. `~/.mimocode/bin/mimo`
 /// 3. `/opt/homebrew/bin/mimo`
 pub fn resolve_mimo_binary() -> String {
-    // Check PATH first
-    if let Ok(output) = std::process::Command::new("which").arg("mimo").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return path;
-            }
-        }
+    if let Some(path) = crate::agent::claude_stream::which_binary("mimo") {
+        return path;
     }
 
-    // Check ~/.mimocode/bin/mimo
     if let Ok(home) = std::env::var("HOME") {
         let mimo_path = PathBuf::from(home).join(".mimocode/bin/mimo");
         if mimo_path.exists() {
@@ -156,27 +149,13 @@ pub fn resolve_mimo_binary() -> String {
 
 /// Detect mimo version by running `mimo --version`.
 pub fn detect_mimo_version(binary: &str) -> Option<String> {
-    std::process::Command::new(binary)
-        .arg("--version")
-        .output()
+    use crate::agent::control_plane::adapter::{parse_version_line, run_probe};
+    run_probe(binary, &["--version"], 10_000)
         .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            } else {
-                None
-            }
-        })
+        .and_then(|raw| parse_version_line(&raw))
 }
 
 /// Check if mimo is available on this system.
 pub fn is_mimo_available() -> bool {
-    let binary = resolve_mimo_binary();
-    std::process::Command::new(&binary)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    detect_mimo_version(&resolve_mimo_binary()).is_some()
 }

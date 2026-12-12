@@ -58,7 +58,10 @@ export function createForkLifecycle(ctx: ForkLifecycleContext) {
     initialAttachments?: Attachment[],
   ) {
     const targetRunId = overrideRunId ?? store.run?.id;
-    if (!targetRunId || getResuming() || store.resumeInFlight) return;
+    if (!targetRunId || getResuming() || store.resumeInFlight) {
+      if (initialMessage) throw new Error("Session resume is not available");
+      return;
+    }
     setResuming(true);
 
     if (mode === "fork") {
@@ -80,6 +83,11 @@ export function createForkLifecycle(ctx: ForkLifecycleContext) {
         initialMessage,
         initialAttachments,
       );
+      if (initialMessage && !resultId) {
+        throw new Error(store.error || "Session resume was interrupted");
+      }
+      // A navigation/load supersedes this resume; never steal the route back.
+      if (store.run?.id !== (resultId ?? targetRunId)) return;
       if (resultId) {
         middleware.subscribeCurrent(resultId, store);
         if (mode === "fork") {
@@ -108,6 +116,7 @@ export function createForkLifecycle(ctx: ForkLifecycleContext) {
       if (mode === "fork" && getForkOverlay()) {
         setForkOverlay({ ...getForkOverlay()!, error: String(e) });
       }
+      if (initialMessage) throw e;
     } finally {
       setResuming(false);
     }

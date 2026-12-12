@@ -11,6 +11,7 @@
   } from "$lib/layout-chrome-context";
   import { fly } from "svelte/transition";
   import * as api from "$lib/api";
+  import { getAgentPreferences } from "$lib/stores/agent-settings-cache.svelte";
   import {
     sessionStore,
     KeybindingStore,
@@ -29,7 +30,8 @@
     shouldShowTopTaskNotificationBanner,
   } from "$lib/chat/task-notification-banner";
   import { useConversationInsight } from "$lib/conversation-insight/use-conversation-insight.svelte";
-  import XTerminal from "$lib/components/XTerminal.svelte";
+  import { getActiveSessionIdentity } from "$lib/utils/active-session";
+  import type XTerminal from "$lib/components/XTerminal.svelte";
   import SessionStatusBar from "$lib/components/SessionStatusBar.svelte";
   import McpStatusPanel from "$lib/components/McpStatusPanel.svelte";
   import PromptInput from "$lib/components/PromptInput.svelte";
@@ -99,7 +101,8 @@
   import SplitDropOverlay from "$lib/components/split/SplitDropOverlay.svelte";
   import { splitWorkspaceStore } from "$lib/split";
   import {
-    setSplitWorkspaceXtermRef,
+    registerSplitWorkspaceLifecycle,
+    unregisterSplitWorkspaceLifecycle,
     reconcileSplitFromUrl,
     activateSplitPane,
     toggleSplitWorkspace,
@@ -220,8 +223,14 @@
       _showToast(t(key as never), kind ?? "info");
     };
 
-    setSplitWorkspaceXtermRef(() => xtermRef);
-    void reconcileSplitFromUrl(get(page).url.searchParams);
+    registerSplitWorkspaceLifecycle({
+      getSessionStore: () => store,
+      getPageUrl: () => get(page).url,
+      replaceState,
+      getXtermRef: () => xtermRef,
+      getCwd: () => store.effectiveCwd || getActiveSessionIdentity().cwd,
+      getCurrentRunId: () => getActiveSessionIdentity().runId,
+    });
 
     registerSessionIslandNotify(chatState.pushPermissionStatus);
     registerToastListener((toast) => {
@@ -245,7 +254,8 @@
     window.addEventListener(api.USER_SETTINGS_CHANGED_EVENT, onUserSettingsChanged);
     return () => {
       layoutChrome.onSelectWorkspaceChange?.(null);
-      setSplitWorkspaceXtermRef(null);
+      unregisterSplitWorkspaceLifecycle();
+      splitWorkspaceStore.onToast = null;
       registerSessionIslandNotify(null);
       registerToastListener(null);
       window.removeEventListener(
@@ -258,7 +268,7 @@
   $effect(() => {
     if (isSplitUrlSyncLocked()) return;
     const params = $page.url.searchParams;
-    void reconcileSplitFromUrl(params);
+    untrack(() => void reconcileSplitFromUrl(params));
   });
   let prevAutoNameRunId = "";
   let autoNameDone = false;
@@ -381,6 +391,11 @@
   });
 
   let currentEffort = $state("");
+  const selectedEffort = $derived.by(() => {
+    if (store.agent !== "codex") return currentEffort;
+    const saved = getAgentPreferences("codex");
+    return saved?.model === store.model ? (saved.effort ?? "") : "";
+  });
   $effect(() => {
     if (store.agent !== "claude") return;
 
@@ -516,7 +531,11 @@
         send.coordinator.reconcileActiveRun(id);
         sendCoordinatorLastActiveRunId = id;
       }
-      if (store.resumeInFlight || chatState.resuming) {
+      if (
+        (store.resumeInFlight || chatState.resuming) &&
+        !isNewChat &&
+        (!id || id === store.run?.id || id === previousSendRunId)
+      ) {
         dbg("effect", "skip loadRun — resume in progress");
         return;
       }
@@ -757,7 +776,7 @@
   } = createPlatformHandlers({
     store,
     getSettings: () => chatState.settings,
-    getCurrentEffort: () => currentEffort,
+    getCurrentEffort: () => selectedEffort,
     setCurrentEffort: (v: string) => {
       currentEffort = v;
     },
@@ -998,7 +1017,6 @@
     openFolderPicker: fp.openFolderPicker,
     handleResume,
     loadCliVersionInfo,
-    promptInputRef: () => promptRef,
     getPromptRef: () => promptRef,
     goto,
     setIsChatAutoScroll: (v) => {
@@ -1019,21 +1037,10 @@
   });
   const sendMessage = send.sendMessage;
 
-  /**
-   */
-  function handleSendRetry(_event: { runId: string; clientMessageId: string }): void {
-    const prompt = promptRef;
-    if (!prompt?.getInputSnapshot) return;
-    const draft = prompt.getInputSnapshot() as { text: string; attachments?: unknown[] };
-    const text = (draft.text ?? "").trim();
-    if (!text) return;
-    const attachments = (draft.attachments ?? []).filter(
-      (a): a is import("$lib/types").Attachment =>
-        typeof a === "object" && a !== null && "contentBase64" in a,
-    );
-    void sendMessage(text, attachments).catch((e) => {
-      dbgWarn("chat", "send.retry.failed", { error: String(e) });
-    });
+  function handleSendRetry(event: { runId: string; clientMessageId: string }): void {
+    if (store.run?.id !== event.runId || store.isLoading) return;
+    // Retry through the composer so paste blocks, paths and draft ownership survive.
+    promptRef?.triggerSend();
   }
 
   let pageDragActive = $state(false);
@@ -1382,7 +1389,7 @@
       parentRunId={store.run?.parent_run_id}
       onEndSession={handleStop}
       onModelChange={handleModelChange}
-      effort={store.features.effortSelector ? currentEffort : undefined}
+      effort={store.features.effortSelector ? selectedEffort : undefined}
       onEffortChange={store.features.effortSelector ? handleEffortChange : undefined}
       onNavigateParent={store.run?.parent_run_id
         ? () => goto(`/chat?run=${store.run!.parent_run_id}`)

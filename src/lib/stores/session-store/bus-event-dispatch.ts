@@ -56,37 +56,30 @@ export interface BusEventDispatchAPI {
   _runIdleHealthCheckIfNeeded(): void;
 }
 
-// ── applyEvent ──
+/** Legacy desktop events have no cursor; only numbered events can be duplicates. */
+function sequence(event: BusEvent): number {
+  return (event as BusEvent & { _seq?: number })._seq ?? 0;
+}
+
+function shouldReduce(event: BusEvent, cursor: number): boolean {
+  if (event.type === "attention_changed" || event.type === "runtime_health_changed") return false;
+  const seq = sequence(event);
+  return seq <= 0 || seq > cursor;
+}
 
 export function applyEventImpl(store: BusEventDispatchAPI, ev: BusEvent): void {
-  // `attention_changed` and `runtime_health_changed` are global snapshot signals
-  if (ev.type === "attention_changed" || ev.type === "runtime_health_changed") {
-    return;
-  }
-  // Guard: drop events for a run we're no longer viewing
-  if (!store.run || ev.run_id !== store.run.id) {
-    dbg("store", "drop stale event", ev.type, "run_id=", ev.run_id, "current=", store.run?.id);
-    return;
-  }
-  // Track WS sequence checkpoint — skip already-processed events (dedup)
-  const evSeq = ((ev as Record<string, unknown>)._seq as number) ?? 0;
-  if (evSeq > 0) {
-    if (evSeq <= store._lastProcessedSeq) {
-      dbg(
-        "store",
-        "drop duplicate event",
-        ev.type,
-        "seq=",
-        evSeq,
-        "last=",
-        store._lastProcessedSeq,
-      );
-      return;
-    }
-    store._lastProcessedSeq = evSeq;
-  }
+  if (!store.run || !("run_id" in ev) || ev.run_id !== store.run.id) return;
+  const previous = store._lastProcessedSeq;
+  if (!shouldReduce(ev, previous)) return;
   store._lastReduceEventType = ev.type;
-  runReduce(ev, null, store as unknown as ReduceStore, false);
+  // Idle snapshotting reads the cursor from inside the reducer.
+  store._lastProcessedSeq = Math.max(previous, sequence(ev));
+  try {
+    runReduce(ev, null, store as unknown as ReduceStore, false);
+  } catch (error) {
+    store._lastProcessedSeq = previous;
+    throw error;
+  }
   store._runIdleHealthCheckIfNeeded();
 }
 
@@ -131,7 +124,7 @@ export function commitReduceCtxImpl(
   replayOnly: boolean,
 ): void {
   // If the session ended, resolve any leftover incomplete tools
-  const runStatus = store.run?.status;
+  const runStatus = ctx.runStatus ?? store.run?.status;
   const sessionDead =
     runStatus === "stopped" || runStatus === "completed" || runStatus === "failed";
   if (sessionDead) {
@@ -177,35 +170,52 @@ export function commitReduceCtxImpl(
   }
 }
 
-// ── applyEventBatch ──
+/** Sync frames, yielded history and inactive panes share the same cursor rule. */
+function reduceRange(
+  store: BusEventDispatchAPI,
+  events: BusEvent[],
+  ctx: ReduceCtx | null,
+  replayOnly: boolean,
+  cursor: number,
+  start = 0,
+  end = events.length,
+): number {
+  for (let i = start; i < end; i++) {
+    const ev = events[i];
+    if (!shouldReduce(ev, cursor)) continue;
+    store._lastReduceEventType = ev.type;
+    runReduce(ev, ctx, store as unknown as ReduceStore, replayOnly);
+    cursor = Math.max(cursor, sequence(ev));
+  }
+  return cursor;
+}
+
+function isTopLevelDelta(event: BusEvent): boolean {
+  return (
+    (event.type === "message_delta" || event.type === "thinking_delta") && !event.parent_tool_use_id
+  );
+}
 
 export function applyEventBatchImpl(
   store: BusEventDispatchAPI,
   events: BusEvent[],
   opts?: { replayOnly?: boolean },
 ): number {
-  const t0 = performance.now();
+  const start = performance.now();
   const replayOnly = opts?.replayOnly ?? false;
-  const ctx = createReduceCtxImpl(store);
-  let localSeq = store._lastProcessedSeq;
-  for (const ev of events) {
-    const evSeq = ((ev as Record<string, unknown>)._seq as number) ?? 0;
-    if (evSeq > 0) localSeq = Math.max(localSeq, evSeq);
-    store._lastReduceEventType = ev.type;
-    runReduce(ev, ctx, store as unknown as ReduceStore, replayOnly);
-  }
-  commitReduceCtxImpl(store, ctx, replayOnly);
-  store._lastProcessedSeq = localSeq;
-  const cpuMs = performance.now() - t0;
-  dbg(
-    "store",
-    `applyEventBatch:sync: ${events.length} events in ${cpuMs.toFixed(1)}ms cpu, timeline=${ctx.tl.length}`,
-  );
+  const cursor = store._lastProcessedSeq;
+  if (!events.some((ev) => shouldReduce(ev, cursor))) return 0;
+  // Token-only frames never update history, indexes or usage. Keep their
+  // identities stable so Svelte does not invalidate the whole timeline.
+  const streamOnly = !replayOnly && events.every(isTopLevelDelta);
+  const ctx = streamOnly ? null : createReduceCtxImpl(store);
+  const next = reduceRange(store, events, ctx, replayOnly, cursor);
+  if (ctx) commitReduceCtxImpl(store, ctx, replayOnly);
+  else store._clearSpawnTimeout();
+  store._lastProcessedSeq = next;
   store._runIdleHealthCheckIfNeeded();
-  return cpuMs;
+  return performance.now() - start;
 }
-
-// ── applyEventBatchAsync ──
 
 export async function applyEventBatchAsyncImpl(
   store: BusEventDispatchAPI,
@@ -215,91 +225,42 @@ export async function applyEventBatchAsyncImpl(
   if (opts.isStale?.()) return null;
   beginHistorySoundMute();
   try {
-    const t0 = performance.now();
-    const isStale = opts.isStale ?? (() => false);
+    const start = performance.now();
     const replayOnly = opts.replayOnly ?? false;
     const ctx = createReduceCtxImpl(store);
-    let localSeq = store._lastProcessedSeq;
-    const CHUNK = 200;
-    const CHUNK_THRESHOLD = 500;
-    const shouldYield = events.length > CHUNK_THRESHOLD;
-    for (let i = 0; i < events.length; i += CHUNK) {
-      if (isStale()) return null;
-      const end = Math.min(i + CHUNK, events.length);
-      for (let j = i; j < end; j++) {
-        const ev = events[j];
-        const evSeq = ((ev as Record<string, unknown>)._seq as number) ?? 0;
-        if (evSeq > 0 && evSeq > localSeq) localSeq = evSeq;
-        store._lastReduceEventType = ev.type;
-        runReduce(ev, ctx, store as unknown as ReduceStore, replayOnly);
-      }
-      if (shouldYield) await yieldToMain();
+    let cursor = store._lastProcessedSeq;
+    const chunk = 200;
+    for (let i = 0; i < events.length; i += chunk) {
+      if (opts.isStale?.()) return null;
+      const end = Math.min(i + chunk, events.length);
+      cursor = reduceRange(store, events, ctx, replayOnly, cursor, i, end);
+      if (events.length > 500 && end < events.length) await yieldToMain();
     }
-    if (isStale()) return null;
-    // Atomic commit: seq + timeline + tools + phase land together.
-    store._lastProcessedSeq = localSeq;
+    if (opts.isStale?.()) return null;
     commitReduceCtxImpl(store, ctx, replayOnly);
-    const wallMs = performance.now() - t0;
-    dbg(
-      "store",
-      `applyEventBatch:async: ${events.length} events in ${wallMs.toFixed(1)}ms ${shouldYield ? "wall" : "cpu"}, timeline=${ctx.tl.length}`,
-    );
-    return wallMs;
+    store._lastProcessedSeq = cursor;
+    // Health checks are live-only; a historic idle must not finalize the
+    // next message on the first live frame following replay.
+    store._needsIdleHealthCheck = false;
+    return performance.now() - start;
   } finally {
     endHistorySoundMute();
   }
 }
 
-// ── buildSnapshotFromEvents ──
-
+/** The caller supplies a fresh, unconnected store, never the foreground store. */
 export function buildSnapshotFromEventsImpl(
-  store: BusEventDispatchAPI,
+  projection: BusEventDispatchAPI,
   run: TaskRun,
   events: BusEvent[],
-): {
-  timeline: TimelineEntry[];
-  tools: HookEvent[];
-  turnUsages: TurnUsage[];
-} {
-  const prevRun = store.run;
-  store.run = run;
-  try {
-    const ctx = createReduceCtxImpl(store);
-    ctx.tl = [];
-    ctx.he = [];
-    ctx.streamText = "";
-    ctx.thinkingText = "";
-    ctx.turnUsages = [];
-    ctx.seenMessageIds = new Set();
-    ctx.seenToolIds = new Set();
-    ctx.toolTlIndex = new Map();
-    ctx.toolHeIndex = new Map();
-    ctx.isStream = run.execution_path === "session_actor";
-    ctx.model = run.model ?? "";
-    ctx.phase = "idle";
-    ctx.error = "";
-    ctx.usage = {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      cost: 0,
-    };
-
-    for (const ev of events) {
-      if (ev.type === "attention_changed" || ev.type === "runtime_health_changed") continue;
-      if (ev.run_id && ev.run_id !== run.id) continue;
-      store._lastReduceEventType = ev.type;
-      runReduce(ev, ctx, store as unknown as ReduceStore, true);
-    }
-
-    finalizeSnapshotCtxTools(ctx, run.status);
-    return {
-      timeline: ctx.tl,
-      tools: ctx.he,
-      turnUsages: ctx.turnUsages,
-    };
-  } finally {
-    store.run = prevRun;
-  }
+): { timeline: TimelineEntry[]; tools: HookEvent[]; turnUsages: TurnUsage[] } {
+  projection.run = run;
+  const ctx = createReduceCtxImpl(projection);
+  ctx.isStream = run.execution_path === "session_actor";
+  ctx.model = run.model ?? "";
+  ctx.phase = "idle";
+  const ownEvents = events.filter((ev) => !("run_id" in ev) || !ev.run_id || ev.run_id === run.id);
+  reduceRange(projection, ownEvents, ctx, true, 0);
+  finalizeSnapshotCtxTools(ctx, run.status);
+  return { timeline: ctx.tl, tools: ctx.he, turnUsages: ctx.turnUsages };
 }

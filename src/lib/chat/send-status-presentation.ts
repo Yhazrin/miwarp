@@ -118,7 +118,7 @@ export function getSendStatusPresentation(
 ): SendStatusPresentation | null {
   if (!event) return null;
 
-  const visible = event.state !== "accepted";
+  const visible = event.state !== "accepted" && event.state !== "cancelled";
   if (!visible) {
     return {
       visible: false,

@@ -1,115 +1,70 @@
 use crate::agent::cli_update::CliInstallMethod;
 use crate::models::UpdateCliResult;
 use crate::process_ext::HideConsole;
-use std::process::Command;
 
-/// One-click update for Claude Code. Claude Code ships via two channels that
-/// don't share a single update path:
-/// - Official installer (macOS/Linux: `~/.local/bin/claude` symlink to
-///   `~/.local/share/claude/versions/<ver>`). The installer exposes a
-///   `claude update` subcommand which we must use — running
-///   `npm install -g @anthropic-ai/claude-code` only updates a parallel copy
-///   under `node_modules`, leaving the user's actual `claude` binary stale.
-/// - npm (`npm install -g @anthropic-ai/claude-code`).
-///
-/// We detect which one is in use by looking at the `which claude` path: if it
-/// resolves inside a `node_modules` tree, the user is on the npm channel;
-/// otherwise we assume the official installer and prefer `claude update`.
-/// Falls back to npm if `claude update` itself fails (e.g. user has the
-/// npm-global copy in PATH but also has the official installer shadowing it).
+/// Updates the installation actually selected by PATH; never creates a parallel
+/// npm copy when a native or Homebrew upgrade fails.
 #[tauri::command]
-
 pub async fn update_claude_cli() -> Result<UpdateCliResult, String> {
-    let claude_path = crate::agent::claude_stream::which_binary("claude");
-
-    let is_npm_install = claude_path
-        .as_deref()
-        .map(|p| p.contains("node_modules"))
-        .unwrap_or(false);
-
-    if !is_npm_install {
-        match run_claude_native_update().await {
-            Ok(result) if result.success => return Ok(result),
-            Ok(result) => {
-                log::warn!(
-                    "[diagnostics] claude update failed (will fall back to npm): exit_code stderr={}",
-                    result.stderr
-                );
-            }
-            Err(e) => {
-                log::warn!(
-                    "[diagnostics] claude update spawn failed (will fall back to npm): {}",
-                    e
-                );
-            }
-        }
-    }
-
-    run_npm_global_install("@anthropic-ai/claude-code").await
+    update_managed_cli("claude-code", "@anthropic-ai/claude-code").await
 }
 
-/// Run `claude update` (the official Anthropic installer's self-update).
-/// Captures stdout/stderr and surfaces a structured `UpdateCliResult`.
-async fn run_claude_native_update() -> Result<UpdateCliResult, String> {
-    let aug_path = crate::agent::claude_stream::augmented_path();
-    let claude =
-        crate::agent::claude_stream::which_binary("claude").unwrap_or_else(|| "claude".to_string());
-
-    log::info!(
-        "[diagnostics] invoking `{} update` (official installer)",
-        claude
-    );
-
-    let claude_owned = claude.clone();
-    let aug_path_owned = aug_path.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(&claude_owned)
-            .arg("update")
-            .env("PATH", &aug_path_owned)
-            .hide_console()
-            .output()
-    })
-    .await
-    .map_err(|e| format!("claude update task failed: {}", e))?;
-
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let success = out.status.success();
-            log::info!(
-                "[diagnostics] claude update: success={}, exit={:?}, stdout_len={}, stderr_len={}",
-                success,
-                out.status.code(),
-                stdout.len(),
-                stderr.len()
-            );
-            if !success {
-                log::warn!("[diagnostics] claude update stderr: {}", stderr);
-            }
-            Ok(UpdateCliResult {
-                success,
-                stdout,
-                stderr,
-            })
-        }
-        Err(e) => {
-            log::warn!("[diagnostics] claude update spawn failed: {}", e);
-            Err(format!("Failed to spawn claude: {}", e))
-        }
-    }
-}
-
-/// One-click update for Codex CLI. Runs `npm install -g @openai/codex`.
 #[tauri::command]
 pub async fn update_codex_cli() -> Result<UpdateCliResult, String> {
-    run_npm_global_install("@openai/codex").await
+    update_managed_cli("codex", "@openai/codex").await
 }
 
-/// One-click update for MiMo Code. Runs `npm install -g @mimo-ai/cli`.
 #[tauri::command]
 pub async fn update_mimo_cli() -> Result<UpdateCliResult, String> {
-    run_npm_global_install("@mimo-ai/cli").await
+    update_managed_cli("mimo", "@mimo-ai/cli").await
+}
+
+async fn update_managed_cli(id: &str, package: &str) -> Result<UpdateCliResult, String> {
+    let info = super::cli_inventory::detect_local_tool(id).await?;
+    if !info.found || info.install_method == "npm" {
+        return run_npm_global_install(package, info.install_path.as_deref()).await;
+    }
+    let path = info.install_path.as_deref().ok_or("Missing CLI path")?;
+    match info.install_method.as_str() {
+        "native" => {
+            let args: &[&str] = if id == "claude-code" { &["update"] } else { &["upgrade", "--method", "curl"] };
+            execute_update(path, args).await
+        }
+        "brew_cask" => {
+            #[cfg(target_os = "macos")]
+            {
+                let resolved = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+                let resolved = resolved.to_string_lossy();
+                let cask = super::cli_inventory::cask_name(&resolved).ok_or("Unrecognized Homebrew cask")?;
+                run_cask_upgrade(cask, id).await
+            }
+            #[cfg(not(target_os = "macos"))]
+            { Err("Homebrew cask updates require macOS".into()) }
+        }
+        _ => Err(format!("Cannot identify the installer for {path}. Use this tool's installation documentation to update it.")),
+    }
+}
+
+async fn execute_update(program: &str, args: &[&str]) -> Result<UpdateCliResult, String> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .env("PATH", crate::agent::claude_stream::augmented_path())
+        .stdin(std::process::Stdio::null())
+        .hide_console()
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(300), command.output())
+        .await
+        .map_err(|_| {
+            "CLI update timed out after 5 minutes; check the installed version before retrying"
+                .to_string()
+        })?
+        .map_err(|e| format!("Failed to start {program}: {e}"))?;
+    Ok(UpdateCliResult {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into(),
+        stderr: String::from_utf8_lossy(&output.stderr).into(),
+    })
 }
 
 /// One-click update for CC-Switch. Multi-source dispatch:
@@ -129,7 +84,9 @@ pub async fn update_ccswitch() -> Result<UpdateCliResult, String> {
         CliInstallMethod,
     };
 
-    let info = detect_ccswitch();
+    let info = tokio::task::spawn_blocking(detect_ccswitch)
+        .await
+        .map_err(|e| e.to_string())?;
     log::info!(
         "[diagnostics] update_ccswitch: detected found={} method={:?} version={:?} path={:?}",
         info.found,
@@ -227,6 +184,10 @@ fn install_method_for_asset(asset_name: &str) -> CliInstallMethod {
 /// Mirrors the per-tool commands above for callers that prefer a single entry point.
 #[tauri::command]
 pub async fn run_cli_update(tool_id: String) -> Result<UpdateCliResult, String> {
+    static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = UPDATE_LOCK
+        .try_lock()
+        .map_err(|_| "Another CLI update is already running".to_string())?;
     match tool_id.as_str() {
         "claude-code" | "claude" => update_claude_cli().await,
         "codex" => update_codex_cli().await,
@@ -243,121 +204,25 @@ pub async fn run_cli_update(tool_id: String) -> Result<UpdateCliResult, String> 
 /// Locates `npm` cross-platform (preferring `.cmd`/`.exe` on Windows to avoid
 /// error 193 from bare `npm`), runs `npm install -g <pkg>`, and returns the
 /// captured output. On a non-zero exit, surfaces stderr in the error message.
-async fn run_npm_global_install(pkg: &str) -> Result<UpdateCliResult, String> {
-    let aug_path = crate::agent::claude_stream::augmented_path();
-
-    let npm = cfg!(windows)
-        .then(|| crate::agent::claude_stream::which_binary("npm.cmd"))
-        .flatten()
-        .or_else(|| crate::agent::claude_stream::which_binary("npm"))
-        .unwrap_or_else(|| "npm".to_string());
-
-    log::info!("[diagnostics] npm install -g {} (via {})", pkg, npm);
-
-    let pkg_owned = pkg.to_string();
-    let npm_owned = npm.clone();
-    let aug_path_clone = aug_path.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(&npm_owned)
-            .args(["install", "-g", &pkg_owned])
-            .env("PATH", &aug_path_clone)
-            .hide_console()
-            .output()
-    })
-    .await
-    .map_err(|e| format!("update task failed: {}", e))?;
-
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let success = out.status.success();
-            log::info!(
-                "[diagnostics] npm install -g {}: success={}, exit={:?}, stdout_len={}, stderr_len={}",
-                pkg,
-                success,
-                out.status.code(),
-                stdout.len(),
-                stderr.len()
-            );
-            if !success {
-                log::warn!("[diagnostics] npm install -g {} stderr: {}", pkg, stderr);
-            }
-            Ok(UpdateCliResult {
-                success,
-                stdout,
-                stderr,
-            })
-        }
-        Err(e) => {
-            log::warn!("[diagnostics] npm install -g {} spawn failed: {}", pkg, e);
-            Err(format!("Failed to spawn npm: {}", e))
-        }
-    }
+async fn run_npm_global_install(
+    pkg: &str,
+    installed_path: Option<&str>,
+) -> Result<UpdateCliResult, String> {
+    let npm_name = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let sibling = installed_path
+        .and_then(|path| std::path::Path::new(path).parent())
+        .map(|dir| dir.join(npm_name))
+        .filter(|path| path.is_file());
+    let npm = sibling
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| crate::agent::claude_stream::which_binary(npm_name))
+        .ok_or("npm is not installed. Install Node.js or use the tool's official installer.")?;
+    execute_update(&npm, &["install", "-g", pkg]).await
 }
 
-/// macOS-only Homebrew cask upgrade. Falls back to `brew install --cask` if the
-/// cask isn't installed yet (covers first-run "一键安装" flows).
+/// Upgrade a detected Homebrew cask without changing installation channels.
 #[cfg(target_os = "macos")]
-async fn run_cask_upgrade(cask: &str, log_label: &str) -> Result<UpdateCliResult, String> {
-    let aug_path = crate::agent::claude_stream::augmented_path();
-
-    // Try `brew upgrade --cask` first; if it exits non-zero (cask not installed),
-    // fall back to `brew install --cask` so users can hit "一键安装" without a separate path.
-    let cask_owned = cask.to_string();
-    let log_label_owned = log_label.to_string();
-    let aug_path_owned = aug_path.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        let upgrade = Command::new("brew")
-            .args(["upgrade", "--cask", &cask_owned])
-            .env("PATH", &aug_path_owned)
-            .hide_console()
-            .output();
-        match upgrade {
-            Ok(out) if out.status.success() => Ok(out),
-            Ok(out) => {
-                log::warn!(
-                    "[diagnostics] brew upgrade --cask {} not installed; falling back to brew install: exit={:?}",
-                    log_label_owned,
-                    out.status.code()
-                );
-                Command::new("brew")
-                    .args(["install", "--cask", &cask_owned])
-                    .env("PATH", &aug_path)
-                    .hide_console()
-                    .output()
-            }
-            Err(e) => Err(e),
-        }
-    })
-    .await
-    .map_err(|e| format!("brew task failed: {}", e))?;
-
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            let success = out.status.success();
-            log::info!(
-                "[diagnostics] brew cask {}: success={}, exit={:?}, stdout_len={}, stderr_len={}",
-                log_label,
-                success,
-                out.status.code(),
-                stdout.len(),
-                stderr.len()
-            );
-            if !success {
-                log::warn!("[diagnostics] brew cask {} stderr: {}", log_label, stderr);
-            }
-            Ok(UpdateCliResult {
-                success,
-                stdout,
-                stderr,
-            })
-        }
-        Err(e) => {
-            log::warn!("[diagnostics] brew cask {} spawn failed: {}", log_label, e);
-            Err(format!("Failed to spawn brew: {}", e))
-        }
-    }
+async fn run_cask_upgrade(cask: &str, _log_label: &str) -> Result<UpdateCliResult, String> {
+    let brew = crate::agent::claude_stream::which_binary("brew").ok_or("Homebrew was not found")?;
+    execute_update(&brew, &["upgrade", "--cask", cask]).await
 }
